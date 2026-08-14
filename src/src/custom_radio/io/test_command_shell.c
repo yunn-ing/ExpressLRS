@@ -64,8 +64,10 @@ static void test_guarded_escape(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
 
     enter_cmd_guarded(&c, 0);
     check(c.mode == CMD_MODE_COMMAND, "守卫 +++BFR 进入 COMMAND");
@@ -76,8 +78,10 @@ static void test_escape_without_silence(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
 
     feed_str(&c, "+++BFR", 0); // 无前置静默
     check(c.mode == CMD_MODE_DATA, "无静默 +++BFR 不进入 COMMAND");
@@ -91,8 +95,10 @@ static void test_escape_abort(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
 
     // 前置静默 + +++BFR，但尾随静默不足（500ms 内又来字节）
     cmdFeed(&c, '+', 1000);
@@ -114,8 +120,10 @@ static void test_random_binary_no_trigger(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
 
     // 确定性 LCG，生成伪随机二进制，连续无静默
     uint32_t state = 0x12345678u;
@@ -143,8 +151,10 @@ static void test_command_set(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
     enter_cmd_guarded(&c, 0);
     drain_resp(&c, (char[256]){0}, 256); // 丢弃 OK:CMD
 
@@ -202,12 +212,38 @@ static void test_command_set(void)
     check(resp_equals(&c, "OK\r\n"), "AT+LINKID=7 设置");
     check(cfg.current.link_id == 7, "  cfg link_id=7");
 
+    // 预置统计值，验证 AT+STAT? 完整输出
+    stats.tx_uart_bytes = 1000;
+    stats.rx_uart_bytes = 2000;
+    stats.tx_rf_frames = 100;
+    stats.rx_rf_frames = 99;
+    stats.crc_errors = 1;
+    stats.sync_errors = 2;
+    stats.timeouts = 3;
+    stats.retries = 4;
+    stats.duplicates = 5;
+    stats.drops = 6;
+    stats.tx_fifo_highwater = 48;
+    stats.rx_fifo_highwater = 32;
+    stats.last_rssi = -40;
+    stats.min_rssi = -60;
+    stats.max_rssi = -30;
+    stats.resync_count = 7;
+
     feed_str(&c, "AT+STAT?\r", 16000);
     {
-        char got[64];
+        char got[512];
         drain_resp(&c, got, sizeof(got));
-        check(strstr(got, "+UPTIME:") == got, "AT+STAT? 返回 UPTIME");
-        check(strstr(got, "\r\nOK\r\n") != NULL, "  AT+STAT? 以 OK 结尾");
+        check(strstr(got, "+TX_UART:1000\r\n") != NULL, "AT+STAT? 含 TX_UART");
+        check(strstr(got, "+RX_UART:2000\r\n") != NULL, "  RX_UART");
+        check(strstr(got, "+CRC_ERR:1\r\n") != NULL, "  CRC_ERR");
+        check(strstr(got, "+DROP:6\r\n") != NULL, "  DROP");
+        check(strstr(got, "+TX_FIFO_HW:48\r\n") != NULL, "  TX_FIFO_HW");
+        check(strstr(got, "+RSSI:-40\r\n") != NULL, "  RSSI 负数正确");
+        check(strstr(got, "+RSSI_MIN:-60\r\n") != NULL, "  RSSI_MIN");
+        check(strstr(got, "+RSSI_MAX:-30\r\n") != NULL, "  RSSI_MAX");
+        check(strstr(got, "+RESYNC:7\r\n") != NULL, "  RESYNC");
+        check(strstr(got, "\r\nOK\r\n") != NULL, "  以 OK 结尾");
     }
 
     feed_str(&c, "AT+SAVE\r", 17000);
@@ -230,8 +266,10 @@ static void test_ato_back_to_data(void)
 {
     CommandShell c;
     RadioConfigStore cfg;
+    RadioStats stats;
     cfgInit(&cfg);
-    cmdInit(&c, &cfg);
+    statsInit(&stats);
+    cmdInit(&c, &cfg, &stats);
     enter_cmd_guarded(&c, 0);
     drain_resp(&c, (char[256]){0}, 256);
 

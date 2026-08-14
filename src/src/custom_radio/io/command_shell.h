@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include "config/radio_config.h"
+#include "diag/radio_stats.h"
 
 #define CMD_ESCAPE_SEQ  "+++BFR"
 #define CMD_ESCAPE_LEN  6
@@ -40,13 +41,14 @@ typedef struct
     uint8_t  pending_reset;        // AT+RESET 置位，由 app 处理
 
     RadioConfigStore *cfg;
+    RadioStats       *stats;       // 诊断统计（供 AT+STAT?）
 } CommandShell;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void cmdInit(CommandShell *c, RadioConfigStore *cfg);
+void cmdInit(CommandShell *c, RadioConfigStore *cfg, RadioStats *stats);
 void cmdFeed(CommandShell *c, uint8_t b, uint32_t now_ms); // 喂一个字节
 void cmdPoll(CommandShell *c, uint32_t now_ms);            // 检测尾随静默 → 进 COMMAND
 

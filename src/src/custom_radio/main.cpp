@@ -11,6 +11,7 @@
 #include "buffer/byte_fifo.h"
 #include "config/radio_config.h"
 #include "io/command_shell.h"
+#include "diag/radio_stats.h"
 
 SX1280Driver Radio;
 
@@ -23,9 +24,22 @@ SX1280Driver Radio;
 static volatile bool txDone = false;
 static volatile bool rxDone = false;
 
+// ISR 内只累加错误计数，主循环再同步进 stats（避免跨 ISR 访问复杂结构）
+static volatile uint32_t gCrcErrors = 0;
+static volatile uint32_t gSyncErrors = 0;
+
 static ICACHE_RAM_ATTR bool onRxDone(uint8_t status)
 {
-    (void)status;
+    if (status & SX12xxDriverCommon::SX12XX_RX_CRC_FAIL)
+    {
+        gCrcErrors++;
+        return true;  // 不置 rxDone：丢弃坏帧，靠发送端超时重传
+    }
+    if (status & SX12xxDriverCommon::SX12XX_RX_SYNCWORD_ERROR)
+    {
+        gSyncErrors++;
+        return true;
+    }
     rxDone = true;
     return true;
 }
@@ -102,8 +116,10 @@ static void serviceUart(CommandShell *cmd)
 }
 
 // 排空命令壳输出：响应 → UART TX；透传数据 → txFifo（NULL 则丢弃，先单向 SLAVE 无上行）
-static void drainCommandOutputs(CommandShell *cmd, ByteFifo *txFifo)
+// 返回实际写入 txFifo 的字节数（供 tx_uart_bytes 统计）
+static uint16_t drainCommandOutputs(CommandShell *cmd, ByteFifo *txFifo)
 {
+    uint16_t pushed = 0;
     if (cmd->resp_out_len > 0)
     {
         Serial.write(cmd->resp_out, cmd->resp_out_len);
@@ -112,9 +128,10 @@ static void drainCommandOutputs(CommandShell *cmd, ByteFifo *txFifo)
     if (cmd->data_out_len > 0)
     {
         if (txFifo)
-            bfifoPushN(txFifo, cmd->data_out, cmd->data_out_len);
+            pushed = bfifoPushN(txFifo, cmd->data_out, cmd->data_out_len);
         cmd->data_out_len = 0;  // 无上行通路时丢弃
     }
+    return pushed;
 }
 
 // ===================== 单向 TX =====================
@@ -199,6 +216,7 @@ static uint8_t  mTxBuf[FRAME_TOTAL_LEN];
 static ByteFifo         txFifo;
 static RadioConfigStore cfg;
 static CommandShell     cmd;
+static RadioStats       stats;
 
 #define M_IDLE            0
 #define M_TX              1
@@ -219,7 +237,8 @@ void setup()
     arqInit(&arq, 3);
     bfifoInit(&txFifo);
     cfgInit(&cfg);
-    cmdInit(&cmd, &cfg);
+    statsInit(&stats);
+    cmdInit(&cmd, &cfg, &stats);
     Radio.TXdoneCallback = onTxDone;
     Radio.RXdoneCallback = onRxDone;
     Serial.println("MASTER_READY");
@@ -228,9 +247,14 @@ void setup()
 void loop()
 {
     serviceUart(&cmd);
-    drainCommandOutputs(&cmd, &txFifo);
+    stats.tx_uart_bytes += drainCommandOutputs(&cmd, &txFifo);
+    stats.crc_errors = gCrcErrors;
+    stats.sync_errors = gSyncErrors;
     if (cmd.pending_reset)
         ESP.restart();
+
+    if (bfifoCount(&txFifo) > stats.tx_fifo_highwater)
+        stats.tx_fifo_highwater = bfifoCount(&txFifo);
 
     uint32_t now = micros();
     Frame frame;
@@ -248,6 +272,7 @@ void loop()
 
             txDone = false;
             Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
+            stats.tx_rf_frames++;
             mState = M_TX;
         }
         break;
@@ -266,6 +291,9 @@ void loop()
         if (rxDone)
         {
             rxDone = false;
+            Radio.GetLastPacketStats();
+            statsNoteRssi(&stats, Radio.LastPacketRSSI);
+            stats.rx_rf_frames++;
             frameDecode(Radio.RXdataBuffer, &frame);
             arqRxProcess(&arq, &frame);
             int acked = arqOnAck(&arq, frame.ack);
@@ -280,11 +308,14 @@ void loop()
                 // 旧 ack，重传当前帧
                 txDone = false;
                 Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
+                stats.tx_rf_frames++;
+                stats.retries++;
                 mState = M_TX;
             }
         }
         else if (micros() - mEnterTime >= M_RX_TIMEOUT_US)
         {
+            stats.timeouts++;
             int retry = arqOnTimeout(&arq);
 
             if (retry)
@@ -292,11 +323,14 @@ void loop()
                 // 重传当前帧
                 txDone = false;
                 Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
+                stats.tx_rf_frames++;
+                stats.retries++;
                 mState = M_TX;
             }
             else
             {
                 // 超过最大重试，放弃
+                stats.drops++;
                 mEnterTime = micros();
                 mState = M_IDLE;
             }
@@ -317,6 +351,7 @@ static uint8_t  sTxBuf[FRAME_TOTAL_LEN];
 static ByteFifo         rxFifo;
 static RadioConfigStore cfg;
 static CommandShell     cmd;
+static RadioStats       stats;
 
 #define S_RX              0
 #define S_GUARD           1
@@ -336,7 +371,8 @@ void setup()
     arqInit(&arq, 3);
     bfifoInit(&rxFifo);
     cfgInit(&cfg);
-    cmdInit(&cmd, &cfg);
+    statsInit(&stats);
+    cmdInit(&cmd, &cfg, &stats);
     Radio.TXdoneCallback = onTxDone;
     Radio.RXdoneCallback = onRxDone;
     Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
@@ -347,6 +383,8 @@ void loop()
 {
     serviceUart(&cmd);
     drainCommandOutputs(&cmd, NULL);  // 先单向：SLAVE 无上行数据通路
+    stats.crc_errors = gCrcErrors;
+    stats.sync_errors = gSyncErrors;
     if (cmd.pending_reset)
         ESP.restart();
 
@@ -358,13 +396,27 @@ void loop()
         if (rxDone)
         {
             rxDone = false;
+            Radio.GetLastPacketStats();
+            statsNoteRssi(&stats, Radio.LastPacketRSSI);
+            stats.rx_rf_frames++;
             frameDecode(Radio.RXdataBuffer, &frame);
             // 只处理 DATA 帧；KEEPALIVE/SYNC（含自身回声）忽略，不回复
             if (frame.type == FRAME_TYPE_DATA)
             {
+                int16_t delta = (int16_t)(frame.seq - arq.expected_rx_seq);
                 int deliver = arqRxProcess(&arq, &frame);
                 if (deliver)
+                {
                     bfifoPushN(&rxFifo, frame.payload, frame.payload_len);
+                    if (bfifoCount(&rxFifo) > stats.rx_fifo_highwater)
+                        stats.rx_fifo_highwater = bfifoCount(&rxFifo);
+                    if (delta > 0)
+                        stats.resync_count++;  // 跳间隙（发送端放弃了一些帧）
+                }
+                else
+                {
+                    stats.duplicates++;  // 重复包，重新 ACK 不交付
+                }
 
                 // 构建回包（KEEPALIVE，piggyback ACK = 收到的 seq）
                 arqBuildTxFrame(&arq, &frame, NULL, 0, FRAME_TYPE_KEEPALIVE);
@@ -380,6 +432,7 @@ void loop()
         {
             txDone = false;
             Radio.TXnb(sTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
+            stats.tx_rf_frames++;
             sState = S_TX;
         }
         break;
@@ -399,6 +452,7 @@ void loop()
         uint8_t out[64];
         uint16_t n = bfifoPopN(&rxFifo, out, sizeof(out));
         Serial.write(out, n);
+        stats.rx_uart_bytes += n;
     }
 
     yield();

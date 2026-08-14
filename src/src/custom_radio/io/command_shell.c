@@ -69,6 +69,13 @@ static void respU32(CommandShell *c, uint32_t v)
     respStr(c, tmp);
 }
 
+static void respI32(CommandShell *c, int32_t v)
+{
+    char tmp[16];
+    snprintf(tmp, sizeof(tmp), "%ld", (long)v);
+    respStr(c, tmp);
+}
+
 static void respOk(CommandShell *c)
 {
     respStr(c, "OK\r\n");
@@ -121,6 +128,34 @@ static void respAti(CommandShell *c)
     respStr(c, "PHY=FLRC\r\n");
     respStr(c, "ROLE="); respStr(c, cfgRoleName(cfg->current.role)); respStr(c, "\r\n");
     respStr(c, "MODE="); respStr(c, cfgModeName(cfg->current.mode)); respStr(c, "\r\n");
+    respOk(c);
+}
+
+static void respStats(CommandShell *c)
+{
+    RadioStats *s = c->stats;
+    if (!s)
+    {
+        respError(c);
+        return;
+    }
+    respStr(c, "+UPTIME:"); respU32(c, c->uptime_ms); respStr(c, "\r\n");
+    respStr(c, "+TX_UART:"); respU32(c, s->tx_uart_bytes); respStr(c, "\r\n");
+    respStr(c, "+RX_UART:"); respU32(c, s->rx_uart_bytes); respStr(c, "\r\n");
+    respStr(c, "+TX_RF:"); respU32(c, s->tx_rf_frames); respStr(c, "\r\n");
+    respStr(c, "+RX_RF:"); respU32(c, s->rx_rf_frames); respStr(c, "\r\n");
+    respStr(c, "+CRC_ERR:"); respU32(c, s->crc_errors); respStr(c, "\r\n");
+    respStr(c, "+SYNC_ERR:"); respU32(c, s->sync_errors); respStr(c, "\r\n");
+    respStr(c, "+TIMEOUT:"); respU32(c, s->timeouts); respStr(c, "\r\n");
+    respStr(c, "+RETRY:"); respU32(c, s->retries); respStr(c, "\r\n");
+    respStr(c, "+DUP:"); respU32(c, s->duplicates); respStr(c, "\r\n");
+    respStr(c, "+DROP:"); respU32(c, s->drops); respStr(c, "\r\n");
+    respStr(c, "+TX_FIFO_HW:"); respU32(c, s->tx_fifo_highwater); respStr(c, "\r\n");
+    respStr(c, "+RX_FIFO_HW:"); respU32(c, s->rx_fifo_highwater); respStr(c, "\r\n");
+    respStr(c, "+RSSI:"); respI32(c, s->last_rssi); respStr(c, "\r\n");
+    respStr(c, "+RSSI_MIN:"); respI32(c, s->min_rssi); respStr(c, "\r\n");
+    respStr(c, "+RSSI_MAX:"); respI32(c, s->max_rssi); respStr(c, "\r\n");
+    respStr(c, "+RESYNC:"); respU32(c, s->resync_count); respStr(c, "\r\n");
     respOk(c);
 }
 
@@ -257,8 +292,7 @@ static void cmdParseLine(CommandShell *c)
     p = ciPrefix(ln, "AT+STAT");
     if (p && p[0] == '?')
     {
-        respStr(c, "+UPTIME:"); respU32(c, c->uptime_ms);
-        respStr(c, "\r\n"); respOk(c);
+        respStats(c);
         return;
     }
 
@@ -288,7 +322,7 @@ static void cmdFeedLine(CommandShell *c, uint8_t b)
     c->line[c->line_len++] = (char)b;
 }
 
-void cmdInit(CommandShell *c, RadioConfigStore *cfg)
+void cmdInit(CommandShell *c, RadioConfigStore *cfg, RadioStats *stats)
 {
     c->mode = CMD_MODE_DATA;
     c->esc_len = 0;
@@ -300,6 +334,7 @@ void cmdInit(CommandShell *c, RadioConfigStore *cfg)
     c->resp_out_len = 0;
     c->pending_reset = 0;
     c->cfg = cfg;
+    c->stats = stats;
 }
 
 void cmdFeed(CommandShell *c, uint8_t b, uint32_t now_ms)
