@@ -11,3 +11,8 @@ src/.vscode
 src/data/*.ini
 src/data/*.json
 src/hardware
+
+# PC 单元测试编译产物 + Python 缓存
+*.exe
+*.pyc
+__pycache__/
