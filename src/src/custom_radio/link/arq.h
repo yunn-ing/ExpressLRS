@@ -1,48 +1,56 @@
 #pragma once
-// BAYCKRC-FLRC-DATALINK Stop-and-Wait ARQ（纯软件模块，无硬件依赖）
+// BAYCKRC-FLRC-DATALINK 半双工 Go-Back-N 滑动窗口 ARQ（纯软件模块，无硬件依赖）
 
 #include <stdint.h>
 #include "frame_codec.h"
 
 #define ARQ_MAX_RETRY_DEFAULT 3
+#define ARQ_WINDOW_DEFAULT    8
 
 typedef struct
 {
-    uint16_t tx_seq;          // 下一个要发送的 seq
-    uint16_t expected_rx_seq; // 期望接收的 seq
-    uint16_t last_rx_ack;     // 最近收到的 ACK（用于 piggyback）
-    uint8_t  retry_count;     // 当前重试次数
-    uint8_t  max_retry;       // 最大重试次数
-    uint16_t dropped;         // 放弃（超最大重试）的帧数统计
+    uint16_t send_base;       // 窗口下界：最早未确认 seq（含）
+    uint16_t next_seq;        // 窗口上界：下一发送 seq（不含）
+    uint16_t expected_rx_seq; // 接收侧：期望收到的下一个 seq
+    uint16_t last_rx_ack;     // 最近收到的累积 ack（piggyback 用）
+    uint8_t  window;          // 窗口大小 W
+    uint8_t  retry_count;     // 当前整窗口重发次数
+    uint8_t  max_retry;       // 最大整窗口重发次数（超过后持续重发，仅计数）
+    uint16_t dropped;         // 超限重发事件统计（诊断，不代表丢帧）
 } Arq;
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-void arqInit(Arq *arq, uint8_t max_retry);
+void arqInit(Arq *arq, uint8_t max_retry, uint8_t window);
 
-// 构建发送帧：填入当前 tx_seq 和 piggyback ack（last_rx_ack）
-// 同时填入 payload 和 type（不推进 tx_seq，只有收到 ACK 才推进）
-void arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t len, uint8_t type);
+// 窗口是否还有空位（next_seq - send_base < window）
+int arqCanSend(const Arq *arq);
 
-// 收到 ACK：如果 ack == tx_seq，说明当前帧已确认，推进 tx_seq 并清零 retry
-// 返回 1=当前帧已确认(可发新帧), 0=旧 ack(忽略)
+// 窗口内已发送但未确认的帧数
+int arqOutstanding(const Arq *arq);
+
+// 构建发送帧：seq = next_seq（发送即占用窗口，next_seq++），ack = last_rx_ack（piggyback）
+// 返回该帧的 seq，供发送端按 seq 索引窗口帧缓存（如 seq & (window-1)，window 须为 2 的幂）
+uint16_t arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t len, uint8_t type, uint8_t flags);
+
+// 构建纯 ACK 帧（SLAVE 回累积 ACK）：type=KEEPALIVE，ack=expected_rx_seq，空 payload
+void arqBuildAckFrame(Arq *arq, Frame *frame);
+
+// 收到累积 ACK：ack=N 表示 seq<N 已全部确认。send_base 推进到 N（钳制在窗口内）
+// 返回确认的帧数（>0 表示有推进），0=旧/重复 ack 无推进
 int arqOnAck(Arq *arq, uint16_t ack);
 
-// 超时：重试次数+1。返回 1=还有重试机会(应重传), 0=超过最大重试(放弃当前帧：
-// 推进 tx_seq、清零 retry_count、dropped++)
+// 超时：整窗口重发。retry_count++。始终返回 1（应重发整个窗口）。
+// 超过 max_retry 时不清零窗口（不放弃，保证 byte-perfect 不丢帧），仅 dropped++ 记录超限事件。
 int arqOnTimeout(Arq *arq);
 
-// 处理收到的数据帧（seq 比较用 16-bit 环绕安全的方式）：
+// 处理收到的数据帧（纯 Go-Back-N，严格按序，16-bit 环绕安全比较）：
 //   seq == expected_rx_seq：新数据，推进 expected，更新 last_rx_ack，返回 1(交付)
-//   seq >  expected_rx_seq（间隙/超前）：发送端放弃了一些帧，跳间隙交付，expected=seq+1，返回 1
-//   seq <  expected_rx_seq（重复/旧）：重新 ACK，返回 0(不交付)
+//   seq != expected_rx_seq（乱序超前或重复）：丢弃、不交付、不改 last_rx_ack，返回 0
 //   非 DATA 帧：不交付、不改 last_rx_ack，返回 0
 int arqRxProcess(Arq *arq, const Frame *frame);
-
-// 是否还有待确认的帧（retry_count > 0 或未收到 ACK）
-// 简化：始终返回 1（上层决定是否重传）
 
 #ifdef __cplusplus
 }

@@ -209,9 +209,14 @@ void loop()
 #elif defined(RADIO_ROLE_MASTER)
 
 static Arq arq;
-static uint8_t  mState = 0;      // 0=IDLE 1=TX 2=WAIT_RX
+static uint8_t  mState = 0;      // 0=IDLE 1=TX 2=WAIT_ACK
 static uint32_t mEnterTime = 0;
-static uint8_t  mTxBuf[FRAME_TOTAL_LEN];
+
+// 窗口帧缓存：seq & (W-1) 索引，缓存编码后的完整帧供 GBN 重发
+static uint8_t  txWindow[ARQ_WINDOW_DEFAULT][FRAME_TOTAL_LEN];
+static uint8_t  mRetransmit = 0; // 0=首次 burst，1=重发窗口
+static int16_t  mTxIdx = 0;      // 当前发送的窗口内偏移
+static uint8_t  mTxLast = 0;     // 当前 TX 帧是否为 burst 最后一帧（END_BURST）
 
 static ByteFifo         txFifo;
 static RadioConfigStore cfg;
@@ -220,9 +225,8 @@ static RadioStats       stats;
 
 #define M_IDLE            0
 #define M_TX              1
-#define M_WAIT_RX         2
-#define M_RX_TIMEOUT_US   60000UL   // 60ms 等回包超时
-#define M_CYCLE_US        100000UL  // 100ms 周期
+#define M_WAIT_ACK        2
+#define M_RX_TIMEOUT_US   10000UL   // 10ms 等累积 ACK 超时
 
 void setup()
 {
@@ -234,7 +238,7 @@ void setup()
     if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
     configFlrc();
-    arqInit(&arq, 3);
+    arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
     bfifoInit(&txFifo);
     cfgInit(&cfg);
     statsInit(&stats);
@@ -242,6 +246,41 @@ void setup()
     Radio.TXdoneCallback = onTxDone;
     Radio.RXdoneCallback = onRxDone;
     Serial.println("MASTER_READY");
+}
+
+// 发送当前窗口帧（mTxIdx 对应）。首次 burst 从 txFifo 取数并 build 进窗口缓存；
+// 重发直接复用缓存帧。返回 1=该帧是 burst 最后一帧（带 END_BURST）。
+static int masterSendCurrent(void)
+{
+    int is_last = 0;
+    if (mRetransmit)
+    {
+        uint16_t seq = arq.send_base + (uint16_t)mTxIdx;
+        is_last = (mTxIdx == arqOutstanding(&arq) - 1);
+        txDone = false;
+        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        stats.tx_rf_frames++;
+        stats.retries++;
+    }
+    else
+    {
+        uint8_t payload[FRAME_PAYLOAD_LEN];
+        uint8_t n = bfifoPopN(&txFifo, payload, FRAME_PAYLOAD_LEN);
+        uint8_t flags = 0;
+        int16_t outstanding_after = arqOutstanding(&arq) + 1;
+        if (outstanding_after >= (int16_t)arq.window || bfifoCount(&txFifo) == 0)
+            flags |= FRAME_FLAG_END_BURST;
+
+        Frame frame;
+        uint16_t seq = arqBuildTxFrame(&arq, &frame, payload, n, FRAME_TYPE_DATA, flags);
+        frameEncode(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], &frame);
+
+        txDone = false;
+        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        stats.tx_rf_frames++;
+        is_last = (flags & FRAME_FLAG_END_BURST) ? 1 : 0;
+    }
+    return is_last;
 }
 
 void loop()
@@ -256,23 +295,17 @@ void loop()
     if (bfifoCount(&txFifo) > stats.tx_fifo_highwater)
         stats.tx_fifo_highwater = bfifoCount(&txFifo);
 
-    uint32_t now = micros();
     Frame frame;
 
     switch (mState)
     {
     case M_IDLE:
-        // 有数据才发（透明单向 MASTER→SLAVE），取 ≤48 字节入 DATA 帧
-        if (now - mEnterTime >= M_CYCLE_US && bfifoCount(&txFifo) > 0)
+        // 有数据且窗口空时才发起新 burst（去掉了固定周期门控）
+        if (bfifoCount(&txFifo) > 0 && arqOutstanding(&arq) == 0)
         {
-            uint8_t payload[FRAME_PAYLOAD_LEN];
-            uint8_t n = bfifoPopN(&txFifo, payload, FRAME_PAYLOAD_LEN);
-            arqBuildTxFrame(&arq, &frame, payload, n, FRAME_TYPE_DATA);
-            frameEncode(mTxBuf, &frame);
-
-            txDone = false;
-            Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
-            stats.tx_rf_frames++;
+            mRetransmit = 0;
+            mTxIdx = 0;
+            mTxLast = (uint8_t)masterSendCurrent();
             mState = M_TX;
         }
         break;
@@ -280,14 +313,23 @@ void loop()
     case M_TX:
         if (txDone)
         {
-            rxDone = false;
-            Radio.RXnb(SX1280_MODE_RX, 50000);
-            mEnterTime = micros();
-            mState = M_WAIT_RX;
+            if (mTxLast)
+            {
+                // burst 最后一帧已发完，切 RX 等累积 ACK
+                rxDone = false;
+                Radio.RXnb(SX1280_MODE_RX, M_RX_TIMEOUT_US);
+                mEnterTime = micros();
+                mState = M_WAIT_ACK;
+            }
+            else
+            {
+                mTxIdx++;
+                mTxLast = (uint8_t)masterSendCurrent();
+            }
         }
         break;
 
-    case M_WAIT_RX:
+    case M_WAIT_ACK:
         if (rxDone)
         {
             rxDone = false;
@@ -295,45 +337,29 @@ void loop()
             statsNoteRssi(&stats, Radio.LastPacketRSSI);
             stats.rx_rf_frames++;
             frameDecode(Radio.RXdataBuffer, &frame);
-            arqRxProcess(&arq, &frame);
-            int acked = arqOnAck(&arq, frame.ack);
+            arqOnAck(&arq, frame.ack);
 
-            if (acked)
+            if (arqOutstanding(&arq) == 0)
             {
-                mEnterTime = micros();
-                mState = M_IDLE;
+                mState = M_IDLE;  // 全部确认
             }
             else
             {
-                // 旧 ack，重传当前帧
-                txDone = false;
-                Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
-                stats.tx_rf_frames++;
-                stats.retries++;
+                // Go-Back-N：从 send_base 重发整个窗口
+                mRetransmit = 1;
+                mTxIdx = 0;
+                mTxLast = (uint8_t)masterSendCurrent();
                 mState = M_TX;
             }
         }
         else if (micros() - mEnterTime >= M_RX_TIMEOUT_US)
         {
             stats.timeouts++;
-            int retry = arqOnTimeout(&arq);
-
-            if (retry)
-            {
-                // 重传当前帧
-                txDone = false;
-                Radio.TXnb(mTxBuf, FRAME_TOTAL_LEN, SX12XX_Radio_1);
-                stats.tx_rf_frames++;
-                stats.retries++;
-                mState = M_TX;
-            }
-            else
-            {
-                // 超过最大重试，放弃
-                stats.drops++;
-                mEnterTime = micros();
-                mState = M_IDLE;
-            }
+            arqOnTimeout(&arq);  // 总是返回 1（重发），不放弃
+            mRetransmit = 1;
+            mTxIdx = 0;
+            mTxLast = (uint8_t)masterSendCurrent();
+            mState = M_TX;
         }
         break;
     }
@@ -368,7 +394,7 @@ void setup()
     if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
     configFlrc();
-    arqInit(&arq, 3);
+    arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
     bfifoInit(&rxFifo);
     cfgInit(&cfg);
     statsInit(&stats);
@@ -403,26 +429,27 @@ void loop()
             // 只处理 DATA 帧；KEEPALIVE/SYNC（含自身回声）忽略，不回复
             if (frame.type == FRAME_TYPE_DATA)
             {
-                int16_t delta = (int16_t)(frame.seq - arq.expected_rx_seq);
                 int deliver = arqRxProcess(&arq, &frame);
                 if (deliver)
                 {
                     bfifoPushN(&rxFifo, frame.payload, frame.payload_len);
                     if (bfifoCount(&rxFifo) > stats.rx_fifo_highwater)
                         stats.rx_fifo_highwater = bfifoCount(&rxFifo);
-                    if (delta > 0)
-                        stats.resync_count++;  // 跳间隙（发送端放弃了一些帧）
                 }
                 else
                 {
-                    stats.duplicates++;  // 重复包，重新 ACK 不交付
+                    stats.duplicates++;  // 乱序/重复帧，纯 GBN 丢弃
                 }
 
-                // 构建回包（KEEPALIVE，piggyback ACK = 收到的 seq）
-                arqBuildTxFrame(&arq, &frame, NULL, 0, FRAME_TYPE_KEEPALIVE);
-                frameEncode(sTxBuf, &frame);
-                sEnterTime = micros();
-                sState = S_GUARD;
+                // 收到 burst 最后一帧（END_BURST）→ 回累积 ACK（ack = expected_rx_seq）
+                if (frame.flags & FRAME_FLAG_END_BURST)
+                {
+                    arqBuildAckFrame(&arq, &frame);
+                    frameEncode(sTxBuf, &frame);
+                    sEnterTime = micros();
+                    sState = S_GUARD;
+                }
+                // 否则继续 RX，等 burst 后续帧
             }
         }
         break;

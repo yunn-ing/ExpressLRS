@@ -18,6 +18,9 @@
 #define FRAME_TYPE_KEEPALIVE 0x01
 #define FRAME_TYPE_SYNC      0x02
 
+// FLAGS 位（byte 11，滑动窗口 burst 控制）
+#define FRAME_FLAG_END_BURST 0x01  // 该帧是本次 burst 的最后一帧，接收端收到后应回累积 ACK
+
 // 字段偏移
 #define FRAME_OFF_MAGIC      0
 #define FRAME_OFF_VERSION    2
@@ -27,7 +30,7 @@
 #define FRAME_OFF_SEQ        6
 #define FRAME_OFF_ACK        8
 #define FRAME_OFF_PAYLOAD_LEN 10
-#define FRAME_OFF_RESERVED   11
+#define FRAME_OFF_FLAGS      11
 #define FRAME_OFF_PAYLOAD    12
 
 // 解码结果
@@ -45,6 +48,7 @@ typedef struct
     uint16_t seq;           // 序号
     uint16_t ack;           // 确认序号（piggyback）
     uint8_t  payload_len;   // payload 实际长度
+    uint8_t  flags;         // 控制标志（FRAME_FLAG_*）
     uint8_t  payload[FRAME_PAYLOAD_LEN];
 } Frame;
 

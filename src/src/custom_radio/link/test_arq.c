@@ -1,4 +1,4 @@
-// ARQ 单元测试（PC host 运行）
+// ARQ 滑动窗口（Go-Back-N）单元测试（PC host 运行）
 // 编译: gcc -o test_arq test_arq.c arq.c frame_codec.c
 
 #include "arq.h"
@@ -17,199 +17,173 @@ static void check(int cond, const char *name)
     }
 }
 
-// 模拟一次完整的 Stop-and-Wait 传输（带确定性丢包），验证无重复、无丢失、有序
-static void test_lossy_channel(void)
-{
-    Arq tx, rx;
-    arqInit(&tx, 3);
-    arqInit(&rx, 3);
-
-    const int N = 50;
-    uint8_t rx_payloads[N];
-    int rx_count = 0;
-    int tx_attempts = 0;
-    int tx_retries = 0;
-
-    // 确定性丢包：每第 3 次发送丢帧，每第 7 次回 ACK 丢（近似模拟 ~1/3 帧丢、~1/7 ACK 丢）
-    int tx_attempt_no = 0;
-    int ack_no = 0;
-
-    for (int i = 0; i < N; i++)
-    {
-        uint8_t payload = (uint8_t)i;
-        int acked = 0;
-
-        for (int attempt = 0; attempt <= 3 && !acked; attempt++)
-        {
-            // 构建发送帧
-            Frame frame;
-            arqBuildTxFrame(&tx, &frame, &payload, 1, FRAME_TYPE_DATA);
-
-            tx_attempts++;
-            tx_attempt_no++;
-
-            // 帧丢失？
-            int frame_lost = (tx_attempt_no % 3 == 0);
-            if (frame_lost)
-            {
-                // 超时重传
-                tx_retries++;
-                int can_retry = arqOnTimeout(&tx);
-                check(can_retry == 1, "帧丢失后还有重试机会");
-                continue;
-            }
-
-            // 接收端处理
-            Frame rx_frame = frame;
-            int deliver = arqRxProcess(&rx, &rx_frame);
-            if (deliver)
-            {
-                rx_payloads[rx_count++] = rx_frame.payload[0];
-            }
-
-            // ACK 丢失？
-            ack_no++;
-            int ack_lost = (ack_no % 7 == 0);
-            if (ack_lost)
-            {
-                tx_retries++;
-                int can_retry = arqOnTimeout(&tx);
-                check(can_retry == 1, "ACK丢失后还有重试机会");
-                continue;
-            }
-
-            // 收到 ACK
-            if (arqOnAck(&tx, rx.last_rx_ack))
-            {
-                acked = 1;
-            }
-        }
-        check(acked, "payload 最终被确认");
-    }
-
-    // 验证：无丢失（rx_count == N），有序（rx_payloads[i] == i），无重复
-    check(rx_count == N, "所有 payload 交付(无丢失)");
-    int ordered = 1;
-    for (int i = 0; i < rx_count; i++)
-        if (rx_payloads[i] != (uint8_t)i) { ordered = 0; break; }
-    check(ordered, "顺序正确(无重复/乱序)");
-    printf("  (tx_attempts=%d, tx_retries=%d)\n", tx_attempts, tx_retries);
-    check(tx_retries > 0, "发生了重传");
-}
-
-// 基本 ACK 推进
-static void test_basic_ack(void)
+// 基本：发 1 帧 + 累积 ACK 推进
+static void test_basic_window(void)
 {
     Arq tx;
-    arqInit(&tx, 3);
+    arqInit(&tx, 3, 8);
     Frame f;
-    uint8_t d = 0xAA;
-    arqBuildTxFrame(&tx, &f, &d, 1, FRAME_TYPE_DATA);
-    check(f.seq == 0, "初始 seq=0");
-    check(arqOnAck(&tx, 0) == 1, "ack=0 确认当前帧");
-    check(tx.tx_seq == 1, "推进到 seq=1");
-    check(arqOnAck(&tx, 0) == 0, "旧 ack=0 忽略");
+    uint8_t p = 0xAA;
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(f.seq == 0, "首帧 seq=0");
+    check(tx.next_seq == 1 && tx.send_base == 0, "next_seq=1");
+    check(arqOutstanding(&tx) == 1, "1 帧未确认");
+    check(arqOnAck(&tx, 1) == 1, "ack=1 确认 1 帧");
+    check(tx.send_base == 1, "send_base=1");
+    check(arqOnAck(&tx, 0) == 0, "旧 ack=0 无推进");
 }
 
-// 重复 DATA 检测
-static void test_duplicate_data(void)
+// 窗口满：发满 W 帧后 arqCanSend=0，累积 ACK 后恢复空位
+static void test_window_full(void)
+{
+    Arq tx;
+    arqInit(&tx, 3, 8);
+    int i;
+    for (i = 0; i < 8; i++) {
+        Frame f;
+        uint8_t p = (uint8_t)i;
+        check(arqCanSend(&tx) == 1, "窗口有空位");
+        arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    }
+    check(tx.next_seq == 8, "发满 8 帧");
+    check(arqCanSend(&tx) == 0, "窗口满，不能发");
+    check(arqOutstanding(&tx) == 8, "8 帧未确认");
+    check(arqOnAck(&tx, 4) == 4, "累积 ACK 确认 4 帧");
+    check(tx.send_base == 4, "send_base=4");
+    check(arqCanSend(&tx) == 1, "窗口恢复空位");
+}
+
+// flags 传递
+static void test_flags(void)
+{
+    Arq tx;
+    arqInit(&tx, 3, 8);
+    Frame f;
+    uint8_t p = 0;
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, FRAME_FLAG_END_BURST);
+    check(f.flags == FRAME_FLAG_END_BURST, "flags 传递 END_BURST");
+}
+
+// ACK 帧构建：ack = expected_rx_seq（累积确认）
+static void test_ack_frame(void)
 {
     Arq rx;
-    arqInit(&rx, 3);
+    arqInit(&rx, 3, 8);
+    rx.expected_rx_seq = 5;
+    Frame ack;
+    arqBuildAckFrame(&rx, &ack);
+    check(ack.type == FRAME_TYPE_KEEPALIVE, "ACK 帧 type=KEEPALIVE");
+    check(ack.ack == 5, "ACK=expected=5");
+    check(ack.payload_len == 0, "ACK 空 payload");
+}
+
+// 接收端纯 GBN：严格按序，乱序/重复丢弃
+static void test_rx_strict_order(void)
+{
+    Arq rx;
+    arqInit(&rx, 3, 8);
     Frame f;
     memset(&f, 0, sizeof(f));
     f.type = FRAME_TYPE_DATA;
     f.seq = 0;
     check(arqRxProcess(&rx, &f) == 1, "seq=0 交付");
-    f.seq = 0;
-    check(arqRxProcess(&rx, &f) == 0, "重复 seq=0 不交付");
     f.seq = 1;
     check(arqRxProcess(&rx, &f) == 1, "seq=1 交付");
+    f.seq = 3;
+    check(arqRxProcess(&rx, &f) == 0, "乱序 seq=3 丢弃(纯GBN)");
+    check(rx.expected_rx_seq == 2, "expected 仍=2");
+    f.seq = 0;
+    check(arqRxProcess(&rx, &f) == 0, "重复 seq=0 丢弃");
+    f.seq = 2;
+    check(arqRxProcess(&rx, &f) == 1, "seq=2 补齐交付");
+    check(rx.expected_rx_seq == 3, "expected=3");
 }
 
-// seq wrap（65535 → 0）
+// 关键正确性：丢中间帧后 GBN 整窗口重发恢复（byte-perfect）
+static void test_gbn_recover_from_gap(void)
+{
+    Arq tx, rx;
+    arqInit(&tx, 3, 8);
+    arqInit(&rx, 3, 8);
+
+    Frame frames[4];
+    uint8_t payloads[4] = {0x10, 0x11, 0x12, 0x13};
+    int i;
+    for (i = 0; i < 4; i++) {
+        uint8_t flags = (i == 3) ? FRAME_FLAG_END_BURST : 0;
+        arqBuildTxFrame(&tx, &frames[i], &payloads[i], 1, FRAME_TYPE_DATA, flags);
+    }
+    check(tx.send_base == 0 && tx.next_seq == 4, "burst 发 4 帧");
+
+    // 信道：seq=0,1 送达，seq=2 丢失，seq=3 送达
+    check(arqRxProcess(&rx, &frames[0]) == 1, "rx 交付 seq=0");
+    check(arqRxProcess(&rx, &frames[1]) == 1, "rx 交付 seq=1");
+    check(arqRxProcess(&rx, &frames[3]) == 0, "rx 丢弃乱序 seq=3");
+    check(rx.expected_rx_seq == 2, "expected=2");
+
+    // 接收端回累积 ACK=2
+    Frame ack;
+    arqBuildAckFrame(&rx, &ack);
+    check(ack.ack == 2, "累积 ack=2");
+
+    // 发送端处理 ACK=2：确认 seq=0,1
+    check(arqOnAck(&tx, ack.ack) == 2, "确认 2 帧");
+    check(tx.send_base == 2 && tx.next_seq == 4, "send_base=2, next_seq=4");
+
+    // GBN 重发：复用缓存的 frames[2], frames[3]（seq 不变，不推进 next_seq）
+    check(arqRxProcess(&rx, &frames[2]) == 1, "rx 交付重发 seq=2");
+    check(arqRxProcess(&rx, &frames[3]) == 1, "rx 交付重发 seq=3");
+    check(rx.expected_rx_seq == 4, "expected=4");
+
+    // 回累积 ACK=4，全部确认
+    arqBuildAckFrame(&rx, &ack);
+    check(ack.ack == 4, "累积 ack=4");
+    check(arqOnAck(&tx, ack.ack) == 2, "确认剩余 2 帧");
+    check(tx.send_base == 4 && tx.next_seq == 4, "全部确认，无未确认帧");
+}
+
+// 超时：持续重发，不放弃（byte-perfect 不丢帧），dropped 记录超限事件
+static void test_timeout_retry(void)
+{
+    Arq tx;
+    arqInit(&tx, 3, 8);
+    Frame f;
+    uint8_t p = 0;
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(arqOnTimeout(&tx) == 1, "重发窗口 1");
+    check(arqOnTimeout(&tx) == 1, "重发窗口 2");
+    check(arqOnTimeout(&tx) == 1, "重发窗口 3");
+    check(arqOnTimeout(&tx) == 1, "超限仍重发(不放弃)");
+    check(tx.send_base == 0 && tx.next_seq == 1, "窗口未清零(不丢帧)");
+    check(tx.dropped == 1, "dropped 记录超限事件");
+}
+
+// seq 环绕（65535 → 0）
 static void test_seq_wrap(void)
 {
     Arq tx;
-    arqInit(&tx, 3);
-    tx.tx_seq = 65535;
+    arqInit(&tx, 3, 8);
+    tx.send_base = 65534;
+    tx.next_seq = 65534;
     Frame f;
-    uint8_t d = 0;
-    arqBuildTxFrame(&tx, &f, &d, 1, FRAME_TYPE_DATA);
+    uint8_t p = 0;
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(f.seq == 65534, "seq=65534");
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
     check(f.seq == 65535, "seq=65535");
-    check(arqOnAck(&tx, 65535) == 1, "ack=65535 确认");
-    check(tx.tx_seq == 0, "wrap 到 seq=0");
+    check(arqOnAck(&tx, 65535) == 1, "ack=65535 确认 1 帧");
+    check(tx.send_base == 65535, "send_base=65535");
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(f.seq == 0, "seq wrap 到 0");
+    check(arqOnAck(&tx, 0) == 1, "ack=0 确认 seq=65535");
+    check(tx.send_base == 0, "send_base wrap 到 0");
 }
 
-// 超过最大重试：验证放弃时的副作用（推进 tx_seq、清零 retry_count、dropped 计数）
-static void test_max_retry(void)
-{
-    Arq tx;
-    arqInit(&tx, 3);
-    check(arqOnTimeout(&tx) == 1, "重试1");
-    check(arqOnTimeout(&tx) == 1, "重试2");
-    check(arqOnTimeout(&tx) == 1, "重试3");
-    check(arqOnTimeout(&tx) == 0, "超过最大重试(放弃)");
-    check(tx.tx_seq == 1, "放弃后 tx_seq 推进到 1");
-    check(tx.retry_count == 0, "放弃后 retry_count 清零");
-    check(tx.dropped == 1, "放弃后 dropped=1");
-}
-
-// 接收端间隙处理：seq > expected 跳间隙交付
-static void test_rx_gap_skip(void)
-{
-    Arq rx;
-    arqInit(&rx, 3);
-    Frame f;
-    memset(&f, 0, sizeof(f));
-    f.type = FRAME_TYPE_DATA;
-    f.seq = 0;
-    check(arqRxProcess(&rx, &f) == 1, "seq=0 交付");
-    f.seq = 5;  // 间隙：seq 1~4 被发送端放弃
-    check(arqRxProcess(&rx, &f) == 1, "seq=5 跳间隙交付");
-    check(rx.expected_rx_seq == 6, "expected 跳到 6");
-    check(rx.last_rx_ack == 5, "ack=5");
-    f.seq = 6;
-    check(arqRxProcess(&rx, &f) == 1, "seq=6 正常交付");
-}
-
-// 端到端：发送端放弃 seq=0 后，接收端跳间隙收到 seq=1
-static void test_giveup_recovery(void)
-{
-    Arq tx, rx;
-    arqInit(&tx, 3);
-    arqInit(&rx, 3);
-
-    uint8_t payload0 = 0x10;
-    Frame f0;
-    arqBuildTxFrame(&tx, &f0, &payload0, 1, FRAME_TYPE_DATA);
-    check(f0.seq == 0, "首帧 seq=0");
-
-    // seq=0 连续丢失，重试 3 次后放弃
-    check(arqOnTimeout(&tx) == 1, "丢帧 重试1");
-    check(arqOnTimeout(&tx) == 1, "丢帧 重试2");
-    check(arqOnTimeout(&tx) == 1, "丢帧 重试3");
-    check(arqOnTimeout(&tx) == 0, "丢帧 放弃");
-    check(tx.tx_seq == 1, "放弃后 tx_seq=1");
-
-    // 下一帧 seq=1，新 payload
-    uint8_t payload1 = 0x11;
-    Frame f1;
-    arqBuildTxFrame(&tx, &f1, &payload1, 1, FRAME_TYPE_DATA);
-    check(f1.seq == 1, "新帧 seq=1");
-
-    // 接收端还在 expected=0（seq=0 从未交付），收到 seq=1 应跳间隙交付
-    int deliver = arqRxProcess(&rx, &f1);
-    check(deliver == 1, "接收端跳间隙交付 seq=1");
-    check(rx.expected_rx_seq == 2, "接收端 expected=2");
-    check(f1.payload[0] == 0x11, "交付的是新 payload");
-}
-
-// 接收端 seq 环绕安全比较
+// 接收端 seq 环绕
 static void test_rx_seq_wrap(void)
 {
     Arq rx;
-    arqInit(&rx, 3);
+    arqInit(&rx, 3, 8);
     rx.expected_rx_seq = 65535;
     Frame f;
     memset(&f, 0, sizeof(f));
@@ -219,20 +193,21 @@ static void test_rx_seq_wrap(void)
     check(rx.expected_rx_seq == 0, "expected wrap 到 0");
     f.seq = 0;
     check(arqRxProcess(&rx, &f) == 1, "seq=0 交付");
-    f.seq = 65534;  // 旧帧（wrap 前已交付过）
-    check(arqRxProcess(&rx, &f) == 0, "旧 seq=65534 不交付");
+    f.seq = 65534;
+    check(arqRxProcess(&rx, &f) == 0, "旧 seq=65534 丢弃");
 }
 
 int main(void)
 {
-    test_basic_ack();
-    test_duplicate_data();
+    test_basic_window();
+    test_window_full();
+    test_flags();
+    test_ack_frame();
+    test_rx_strict_order();
+    test_gbn_recover_from_gap();
+    test_timeout_retry();
     test_seq_wrap();
-    test_max_retry();
-    test_rx_gap_skip();
-    test_giveup_recovery();
     test_rx_seq_wrap();
-    test_lossy_channel();
 
     printf("\n%s\n", g_fail == 0 ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return g_fail == 0 ? 0 : 1;

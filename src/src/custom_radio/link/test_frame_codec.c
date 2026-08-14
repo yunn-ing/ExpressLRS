@@ -47,6 +47,33 @@ static void test_roundtrip(const char *name, uint16_t seq, uint16_t ack, const u
         check(memcmp(g.payload, payload, payload_len) == 0, "  payload content");
 }
 
+static void test_flags_roundtrip(void)
+{
+    uint8_t buf[FRAME_TOTAL_LEN];
+    Frame f, g;
+    memset(&f, 0, sizeof(f));
+    f.type = FRAME_TYPE_DATA;
+    f.seq = 7;
+    f.ack = 3;
+    f.flags = FRAME_FLAG_END_BURST;
+    f.payload_len = 0;
+    frameEncode(buf, &f);
+
+    int r = frameDecode(buf, &g);
+    check(r == FRAME_DECODE_OK, "flags round-trip");
+    check(g.flags == FRAME_FLAG_END_BURST, "  END_BURST 标志保留");
+
+    // flags=0 正常解码
+    memset(&f, 0, sizeof(f));
+    f.type = FRAME_TYPE_KEEPALIVE;
+    f.seq = 0;
+    f.ack = 9;
+    f.flags = 0;
+    frameEncode(buf, &f);
+    r = frameDecode(buf, &g);
+    check(r == FRAME_DECODE_OK && g.flags == 0, "  flags=0 保留");
+}
+
 int main(void)
 {
     uint8_t payload48[48];
@@ -62,6 +89,9 @@ int main(void)
     // payload=48
     for (i = 0; i < 48; i++) payload48[i] = (uint8_t)i;
     test_roundtrip("payload=48", 102, 202, payload48, 48);
+
+    // flags round-trip
+    test_flags_roundtrip();
 
     // seq wrap: 65535
     test_roundtrip("seq=65535", 65535, 0, NULL, 0);

@@ -20,7 +20,7 @@ void frameEncode(uint8_t *buf, const Frame *frame)
     buf[FRAME_OFF_ACK]       = (uint8_t)(frame->ack >> 8);
     buf[FRAME_OFF_ACK + 1]   = (uint8_t)(frame->ack & 0xFF);
     buf[FRAME_OFF_PAYLOAD_LEN] = payload_len;
-    buf[FRAME_OFF_RESERVED]  = 0;
+    buf[FRAME_OFF_FLAGS]    = frame->flags;
 
     if (payload_len > 0)
         memcpy(&buf[FRAME_OFF_PAYLOAD], frame->payload, payload_len);
@@ -45,6 +45,7 @@ int frameDecode(const uint8_t *buf, Frame *frame)
     frame->seq         = ((uint16_t)buf[FRAME_OFF_SEQ] << 8) | buf[FRAME_OFF_SEQ + 1];
     frame->ack         = ((uint16_t)buf[FRAME_OFF_ACK] << 8) | buf[FRAME_OFF_ACK + 1];
     frame->payload_len = buf[FRAME_OFF_PAYLOAD_LEN];
+    frame->flags       = buf[FRAME_OFF_FLAGS];
 
     if (frame->payload_len > 0)
         memcpy(frame->payload, &buf[FRAME_OFF_PAYLOAD], frame->payload_len);

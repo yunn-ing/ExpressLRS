@@ -50,28 +50,35 @@
     "magic": [186, 190],
     "version": 1,
     "types": { "DATA": 0, "KEEPALIVE": 1, "SYNC": 2 },
-    "offsets": { "magic": 0, "version": 2, "type": 3, "link_id": 4, "epoch": 5, "seq": 6, "ack": 8, "payload_len": 10, "reserved": 11, "payload": 12 }
+    "flags": { "offset": 11, "END_BURST": 1, "meaning": "END_BURST 标记 burst 最后一帧, 接收端据此回累积 ACK" },
+    "offsets": { "magic": 0, "version": 2, "type": 3, "link_id": 4, "epoch": 5, "seq": 6, "ack": 8, "payload_len": 10, "flags": 11, "payload": 12 }
   },
   "arq": {
-    "type": "Stop-and-Wait",
+    "type": "Go-Back-N 滑动窗口 (半双工)",
+    "window": 8,
     "max_retry": 3,
-    "struct": ["tx_seq:uint16", "expected_rx_seq:uint16", "last_rx_ack:uint16", "retry_count:uint8", "max_retry:uint8", "dropped:uint16"],
+    "struct": ["send_base:uint16", "next_seq:uint16", "expected_rx_seq:uint16", "last_rx_ack:uint16", "window:uint8", "retry_count:uint8", "max_retry:uint8", "dropped:uint16"],
     "functions": {
-      "arqInit": "初始化, 清零 dropped",
-      "arqBuildTxFrame": "填 seq=tx_seq, ack=last_rx_ack(piggyback)",
-      "arqOnAck": "ack==tx_seq 时 tx_seq++ 且 retry_count=0",
-      "arqOnTimeout": "retry_count++; 若>max_retry: tx_seq++,retry_count=0,dropped++,return 0; 否则 return 1",
-      "arqRxProcess": "非DATA return 0; delta=(int16_t)(seq-expected); ==0 交付; >0 跳间隙交付; <0 重复重新ACK"
+      "arqInit": "初始化 (max_retry, window)",
+      "arqCanSend": "窗口是否还有空位 (next_seq-send_base<window)",
+      "arqOutstanding": "窗口内未确认帧数",
+      "arqBuildTxFrame": "seq=next_seq(发送即推进), ack=last_rx_ack, flags 参数; 返回 seq",
+      "arqBuildAckFrame": "KEEPALIVE, ack=expected_rx_seq (累积确认)",
+      "arqOnAck": "累积确认 send_base=ack(钳制窗口内), 返回确认帧数, 清零 retry_count",
+      "arqOnTimeout": "retry_count++; 超限 dropped++ 但不放弃(持续重发保 byte-perfect); 总是返回 1",
+      "arqRxProcess": "纯 GBN 严格按序: delta==0 交付 expected++; 否则丢弃(乱序/重复, 不跳间隙)"
     },
-    "seq_wrap": "(int16_t) 差值环绕安全比较"
+    "seq_wrap": "(int16_t) 差值环绕安全比较",
+    "window_cache": "MASTER txWindow[8][60] 按 seq&7 索引, GBN 重发复用",
+    "note": "纯 GBN 严格按序(去掉跳间隙交付), 否则与整窗口重发冲突导致丢帧"
   },
   "tdd": {
-    "master_states": ["M_IDLE", "M_TX", "M_WAIT_RX"],
+    "master_states": ["M_IDLE", "M_TX", "M_WAIT_ACK"],
     "slave_states": ["S_RX", "S_GUARD", "S_TX"],
-    "master_cycle_us": 100000,
-    "rx_timeout_us": 60000,
+    "rx_timeout_us": 10000,
     "slave_guard_us": 500,
-    "role": "MASTER 唯一时间源, SLAVE 禁止自主发射"
+    "role": "MASTER 唯一时间源, SLAVE 禁止自主发射",
+    "note": "MASTER 去固定周期门控, burst 逐帧发送(每帧等 TX_DONE), 满窗/数据空则 END_BURST 切 RX 等累积 ACK"
   },
   "uart_command": {
     "baud": 115200,
@@ -133,6 +140,16 @@
       "master_stats": { "TX_UART": 1000, "TX_RF": 22, "RX_RF": 22, "CRC_ERR": 0, "RETRY": 0, "DROP": 0, "TIMEOUT": 0, "TX_FIFO_HW": 999, "RSSI": -43 },
       "slave_stats": { "RX_UART": 1000, "TX_RF": 22, "RX_RF": 22, "CRC_ERR": 21, "RX_FIFO_HW": 48, "RSSI": -47 },
       "throughput_bps": 125
+    },
+    "agent8_first_step": {
+      "date": "2026-08-15",
+      "result": "PASS",
+      "change": "Go-Back-N 滑动窗口 ARQ (W=8) + END_BURST + 累积 ACK, 去固定周期门控",
+      "bench_100kb": { "bytes": 100000, "errors": 0, "goodput": "100%", "throughput_kbps": 89.18 },
+      "bench_1mb": { "bytes": 1000000, "errors": 0, "goodput": "100%", "throughput_kbps": 89.21 },
+      "master_stats": { "TX_UART": 1100000, "TX_RF": 29872, "RX_RF": 16028, "CRC_ERR": 1, "TIMEOUT": 1, "RETRY": 4, "DUP": 0, "DROP": 0, "TX_FIFO_HW": 203, "RESYNC": 0 },
+      "slave_stats": { "RX_UART": 1100000, "TX_RF": 16029, "RX_RF": 29871, "CRC_ERR": 2, "DUP": 3, "DROP": 0, "RX_FIFO_HW": 48, "RESYNC": 0 },
+      "conclusion": "吞吐 89 kbps 已达 UART 115200 物理上限(92160 bps), 超出 2500 B/s 目标 4.5 倍; DROP=0 无丢帧"
     }
   },
   "known_issues": [
@@ -141,11 +158,11 @@
     { "issue": "retry=111 无限重试", "status": "已修复" },
     { "issue": "SX1280 RX 超时(50ms)不触发 DIO1", "severity": "非 bug" },
     { "issue": "SLAVE 近距离 ~1次/帧 CRC 错误(21次/22帧, 0 数据丢失)", "severity": "RF 表征, 待长距离确认", "reason": "强信号 FLRC 同步字虚假触发" },
-    { "issue": "吞吐 ~125 B/s", "severity": "待优化(Agent 8)", "reason": "M_CYCLE_US=100ms 保守周期" }
+    { "issue": "吞吐 ~125 B/s", "severity": "已解决(Agent 8 第一步)", "result": "89.21 kbps (11151 B/s), 达 UART 115200 物理上限", "reason": "改为 Go-Back-N 滑动窗口 + 去固定周期门控" }
   ],
   "next_steps": [
-    "实测丢包恢复: 断电 SLAVE 看 MASTER dropped 递增且不卡死",
-    "Agent 8 Integration: 吞吐优化(≥2500 B/s) + 1MB/10MB byte-perfect + 双向同时传输 + MAVLink/QGC"
+    "Agent 8 后续: 10MB byte-perfect(后台跑中) + 双向同时传输 + MAVLink/QGC 验证",
+    "实测丢包恢复: 断电 SLAVE 看 MASTER 持续重发且不丢帧(纯 GBN 不放弃)"
   ],
   "constraints": [
     "CPU 保持 80MHz, 勿改 160MHz",
