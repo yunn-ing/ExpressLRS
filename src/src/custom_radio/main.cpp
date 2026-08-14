@@ -8,6 +8,9 @@
 #include "SX1280Driver.h"
 #include "link/frame_codec.h"
 #include "link/arq.h"
+#include "buffer/byte_fifo.h"
+#include "config/radio_config.h"
+#include "io/command_shell.h"
 
 SX1280Driver Radio;
 
@@ -85,6 +88,35 @@ static void checkBootloaderCommand()
     }
 }
 
+// 统一 UART 接收路径：每字节先喂 Boot hook，再喂命令壳（DATA/COMMAND 判定）
+static void serviceUart(CommandShell *cmd)
+{
+    while (Serial.available())
+    {
+        uint8_t c = (uint8_t)Serial.read();
+        if (bayckrcBoot353FeedByte(c))
+            bayckrcBoot353Enter(Serial);  // 不会返回
+        cmdFeed(cmd, c, millis());
+    }
+    cmdPoll(cmd, millis());
+}
+
+// 排空命令壳输出：响应 → UART TX；透传数据 → txFifo（NULL 则丢弃，先单向 SLAVE 无上行）
+static void drainCommandOutputs(CommandShell *cmd, ByteFifo *txFifo)
+{
+    if (cmd->resp_out_len > 0)
+    {
+        Serial.write(cmd->resp_out, cmd->resp_out_len);
+        cmd->resp_out_len = 0;
+    }
+    if (cmd->data_out_len > 0)
+    {
+        if (txFifo)
+            bfifoPushN(txFifo, cmd->data_out, cmd->data_out_len);
+        cmd->data_out_len = 0;  // 无上行通路时丢弃
+    }
+}
+
 // ===================== 单向 TX =====================
 #ifdef RADIO_ROLE_TX
 
@@ -156,30 +188,23 @@ void loop()
     delay(1);
 }
 
-// ===================== TDD MASTER（Frame + ARQ） =====================
+// ===================== TDD MASTER（Frame + ARQ + UART/Command） =====================
 #elif defined(RADIO_ROLE_MASTER)
 
 static Arq arq;
 static uint8_t  mState = 0;      // 0=IDLE 1=TX 2=WAIT_RX
 static uint32_t mEnterTime = 0;
-static uint32_t mRttStart = 0;
-static uint16_t mDataCounter = 0;
 static uint8_t  mTxBuf[FRAME_TOTAL_LEN];
+
+static ByteFifo         txFifo;
+static RadioConfigStore cfg;
+static CommandShell     cmd;
 
 #define M_IDLE            0
 #define M_TX              1
 #define M_WAIT_RX         2
 #define M_RX_TIMEOUT_US   60000UL   // 60ms 等回包超时
 #define M_CYCLE_US        100000UL  // 100ms 周期
-#define TEST_PAYLOAD_LEN  40
-
-static void fillTestPayload(uint8_t *payload, uint16_t counter)
-{
-    payload[0] = (uint8_t)(counter >> 8);
-    payload[1] = (uint8_t)(counter & 0xFF);
-    for (int i = 2; i < TEST_PAYLOAD_LEN; i++)
-        payload[i] = (uint8_t)i;
-}
 
 void setup()
 {
@@ -192,10 +217,9 @@ void setup()
     Serial.println("RADIO=OK");
     configFlrc();
     arqInit(&arq, 3);
-    Serial.print("DEBUG RXbuf=");
-    Serial.print(sizeof(Radio.RXdataBuffer));
-    Serial.print(" maxretry=");
-    Serial.println(arq.max_retry);
+    bfifoInit(&txFifo);
+    cfgInit(&cfg);
+    cmdInit(&cmd, &cfg);
     Radio.TXdoneCallback = onTxDone;
     Radio.RXdoneCallback = onRxDone;
     Serial.println("MASTER_READY");
@@ -203,19 +227,23 @@ void setup()
 
 void loop()
 {
-    checkBootloaderCommand();
+    serviceUart(&cmd);
+    drainCommandOutputs(&cmd, &txFifo);
+    if (cmd.pending_reset)
+        ESP.restart();
+
     uint32_t now = micros();
     Frame frame;
 
     switch (mState)
     {
     case M_IDLE:
-        if (now - mEnterTime >= M_CYCLE_US)
+        // 有数据才发（透明单向 MASTER→SLAVE），取 ≤48 字节入 DATA 帧
+        if (now - mEnterTime >= M_CYCLE_US && bfifoCount(&txFifo) > 0)
         {
-            // 构建新数据帧（seq=tx_seq，ack=last_rx_ack）
-            uint8_t payload[TEST_PAYLOAD_LEN];
-            fillTestPayload(payload, mDataCounter);
-            arqBuildTxFrame(&arq, &frame, payload, TEST_PAYLOAD_LEN, FRAME_TYPE_DATA);
+            uint8_t payload[FRAME_PAYLOAD_LEN];
+            uint8_t n = bfifoPopN(&txFifo, payload, FRAME_PAYLOAD_LEN);
+            arqBuildTxFrame(&arq, &frame, payload, n, FRAME_TYPE_DATA);
             frameEncode(mTxBuf, &frame);
 
             txDone = false;
@@ -227,14 +255,8 @@ void loop()
     case M_TX:
         if (txDone)
         {
-            Serial.print("M_TX seq=");
-            Serial.print(arq.tx_seq);
-            Serial.print(" ack=");
-            Serial.println(arq.last_rx_ack);
-
             rxDone = false;
             Radio.RXnb(SX1280_MODE_RX, 50000);
-            mRttStart = micros();
             mEnterTime = micros();
             mState = M_WAIT_RX;
         }
@@ -248,14 +270,8 @@ void loop()
             arqRxProcess(&arq, &frame);
             int acked = arqOnAck(&arq, frame.ack);
 
-            Serial.print("M_RX ack=");
-            Serial.print(frame.ack);
-            Serial.print(" RTT=");
-            Serial.println(micros() - mRttStart);
-
             if (acked)
             {
-                mDataCounter++;
                 mEnterTime = micros();
                 mState = M_IDLE;
             }
@@ -270,14 +286,6 @@ void loop()
         else if (micros() - mEnterTime >= M_RX_TIMEOUT_US)
         {
             int retry = arqOnTimeout(&arq);
-            Serial.print("M_TIMEOUT seq=");
-            Serial.print(arq.tx_seq);
-            Serial.print(" retry=");
-            Serial.print(arq.retry_count);
-            Serial.print(" max=");
-            Serial.print(arq.max_retry);
-            Serial.print(" ret=");
-            Serial.println(retry);
 
             if (retry)
             {
@@ -289,7 +297,6 @@ void loop()
             else
             {
                 // 超过最大重试，放弃
-                mDataCounter++;
                 mEnterTime = micros();
                 mState = M_IDLE;
             }
@@ -299,13 +306,17 @@ void loop()
     yield();
 }
 
-// ===================== TDD SLAVE（Frame + ARQ） =====================
+// ===================== TDD SLAVE（Frame + ARQ + UART/Command） =====================
 #elif defined(RADIO_ROLE_SLAVE)
 
 static Arq arq;
 static uint8_t  sState = 0;      // 0=RX 1=GUARD 2=TX
 static uint32_t sEnterTime = 0;
 static uint8_t  sTxBuf[FRAME_TOTAL_LEN];
+
+static ByteFifo         rxFifo;
+static RadioConfigStore cfg;
+static CommandShell     cmd;
 
 #define S_RX              0
 #define S_GUARD           1
@@ -323,6 +334,9 @@ void setup()
     Serial.println("RADIO=OK");
     configFlrc();
     arqInit(&arq, 3);
+    bfifoInit(&rxFifo);
+    cfgInit(&cfg);
+    cmdInit(&cmd, &cfg);
     Radio.TXdoneCallback = onTxDone;
     Radio.RXdoneCallback = onRxDone;
     Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
@@ -331,7 +345,11 @@ void setup()
 
 void loop()
 {
-    checkBootloaderCommand();
+    serviceUart(&cmd);
+    drainCommandOutputs(&cmd, NULL);  // 先单向：SLAVE 无上行数据通路
+    if (cmd.pending_reset)
+        ESP.restart();
+
     Frame frame;
 
     switch (sState)
@@ -346,12 +364,7 @@ void loop()
             {
                 int deliver = arqRxProcess(&arq, &frame);
                 if (deliver)
-                {
-                    Serial.print("S_RX seq=");
-                    Serial.print(frame.seq);
-                    Serial.print(" len=");
-                    Serial.println(frame.payload_len);
-                }
+                    bfifoPushN(&rxFifo, frame.payload, frame.payload_len);
 
                 // 构建回包（KEEPALIVE，piggyback ACK = 收到的 seq）
                 arqBuildTxFrame(&arq, &frame, NULL, 0, FRAME_TYPE_KEEPALIVE);
@@ -374,13 +387,20 @@ void loop()
     case S_TX:
         if (txDone)
         {
-            Serial.print("S_TX ack=");
-            Serial.println(arq.last_rx_ack);
             Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
             sState = S_RX;
         }
         break;
     }
+
+    // 透明输出：RF 收到的数据 → UART（仅 DATA 模式，避免污染命令响应）
+    if (cmd.mode == CMD_MODE_DATA && bfifoCount(&rxFifo) > 0)
+    {
+        uint8_t out[64];
+        uint16_t n = bfifoPopN(&rxFifo, out, sizeof(out));
+        Serial.write(out, n);
+    }
+
     yield();
 }
 
