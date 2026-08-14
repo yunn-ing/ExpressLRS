@@ -218,10 +218,16 @@ def cmd_bench(args):
 
 def cmd_stat(args):
     s = open_port(args.port, args.baud, timeout=0.5)
+    s.reset_input_buffer()  # 丢弃启动 banner 等残留
     out = send_guarded(s, "AT+STAT?", timeout=2.0)
     text = out.decode(errors="replace")
     print("---- AT+STAT? ----")
     print(text.strip())
+    # 退出命令模式，避免后续数据测试被当成命令解析
+    s.write(b"ATO\r")
+    s.flush()
+    time.sleep(0.2)
+    s.reset_input_buffer()
     s.close()
 
 
