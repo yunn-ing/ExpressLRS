@@ -147,9 +147,10 @@
       "change": "Go-Back-N 滑动窗口 ARQ (W=8) + END_BURST + 累积 ACK, 去固定周期门控",
       "bench_100kb": { "bytes": 100000, "errors": 0, "goodput": "100%", "throughput_kbps": 89.18 },
       "bench_1mb": { "bytes": 1000000, "errors": 0, "goodput": "100%", "throughput_kbps": 89.21 },
+      "bench_10mb": { "bytes": 10000000, "errors": 0, "goodput": "100%", "throughput_kbps": 89.73, "duration_s": 891.6 },
       "master_stats": { "TX_UART": 1100000, "TX_RF": 29872, "RX_RF": 16028, "CRC_ERR": 1, "TIMEOUT": 1, "RETRY": 4, "DUP": 0, "DROP": 0, "TX_FIFO_HW": 203, "RESYNC": 0 },
       "slave_stats": { "RX_UART": 1100000, "TX_RF": 16029, "RX_RF": 29871, "CRC_ERR": 2, "DUP": 3, "DROP": 0, "RX_FIFO_HW": 48, "RESYNC": 0 },
-      "conclusion": "吞吐 89 kbps 已达 UART 115200 物理上限(92160 bps), 超出 2500 B/s 目标 4.5 倍; DROP=0 无丢帧"
+      "conclusion": "吞吐 89 kbps 已达 UART 115200 物理上限(92160 bps), 超出 2500 B/s 目标 4.5 倍; 1MB/10MB byte-perfect 均 0 错误 DROP=0"
     }
   },
   "known_issues": [
@@ -161,7 +162,7 @@
     { "issue": "吞吐 ~125 B/s", "severity": "已解决(Agent 8 第一步)", "result": "89.21 kbps (11151 B/s), 达 UART 115200 物理上限", "reason": "改为 Go-Back-N 滑动窗口 + 去固定周期门控" }
   ],
   "next_steps": [
-    "Agent 8 后续: 10MB byte-perfect(后台跑中) + 双向同时传输 + MAVLink/QGC 验证",
+    "Agent 8 后续: 双向同时传输 + MAVLink/QGC 验证",
     "实测丢包恢复: 断电 SLAVE 看 MASTER 持续重发且不丢帧(纯 GBN 不放弃)"
   ],
   "constraints": [
