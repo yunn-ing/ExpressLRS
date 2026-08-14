@@ -136,10 +136,19 @@ void loop()
     delay(1);
 }
 
-// ===================== Ping-Pong MASTER =====================
+// ===================== TDD MASTER（非阻塞状态机） =====================
 #elif defined(RADIO_ROLE_MASTER)
 
 static uint16_t mSeq = 0;
+static uint8_t  mState = 0;      // 0=IDLE 1=TX 2=WAIT_RX
+static uint32_t mEnterTime = 0;
+static uint32_t mRttStart = 0;
+
+#define M_IDLE            0
+#define M_TX              1
+#define M_WAIT_RX         2
+#define M_RX_TIMEOUT_US   60000UL   // 60ms 等回包超时
+#define M_CYCLE_US        100000UL  // 100ms 周期
 
 void setup()
 {
@@ -158,44 +167,70 @@ void setup()
 
 void loop()
 {
+    uint32_t now = micros();
     uint8_t buf[RF_PAYLOAD_LEN];
-    fillBuf(buf, mSeq);
 
-    // 1. TX
-    txDone = false;
-    Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
-    waitTxDone();
-    Serial.print("M_TX seq=");
-    Serial.println(mSeq);
-
-    // 2. RX 等待回包（软件超时 60ms）
-    rxDone = false;
-    uint32_t t0 = micros();
-    Radio.RXnb(SX1280_MODE_RX, 50000);
-    uint32_t t1 = millis();
-    while (!rxDone && (millis() - t1 < 60))
-        yield();
-    uint32_t rtt = micros() - t0;
-
-    if (rxDone)
+    switch (mState)
     {
-        Serial.print("M_RX seq=");
-        Serial.print(readSeq());
-        Serial.print(" RTT=");
-        Serial.println(rtt);
-    }
-    else
-    {
-        Serial.print("M_TIMEOUT seq=");
-        Serial.println(mSeq);
-    }
+    case M_IDLE:
+        // 等待周期到，发起下一轮
+        if (now - mEnterTime >= M_CYCLE_US)
+        {
+            fillBuf(buf, mSeq);
+            txDone = false;
+            Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
+            mState = M_TX;
+        }
+        break;
 
-    mSeq++;
-    delay(100);
+    case M_TX:
+        if (txDone)
+        {
+            Serial.print("M_TX seq=");
+            Serial.println(mSeq);
+            rxDone = false;
+            Radio.RXnb(SX1280_MODE_RX, 50000);
+            mRttStart = micros();
+            mEnterTime = micros();
+            mState = M_WAIT_RX;
+        }
+        break;
+
+    case M_WAIT_RX:
+        if (rxDone)
+        {
+            Serial.print("M_RX seq=");
+            Serial.print(readSeq());
+            Serial.print(" RTT=");
+            Serial.println(micros() - mRttStart);
+            mSeq++;
+            mEnterTime = micros();
+            mState = M_IDLE;
+        }
+        else if (micros() - mEnterTime >= M_RX_TIMEOUT_US)
+        {
+            Serial.print("M_TIMEOUT seq=");
+            Serial.println(mSeq);
+            mSeq++;
+            mEnterTime = micros();
+            mState = M_IDLE;
+        }
+        break;
+    }
+    yield();
 }
 
-// ===================== Ping-Pong SLAVE =====================
+// ===================== TDD SLAVE（非阻塞状态机） =====================
 #elif defined(RADIO_ROLE_SLAVE)
+
+static uint16_t sSeq = 0;
+static uint8_t  sState = 0;      // 0=RX 1=GUARD 2=TX
+static uint32_t sEnterTime = 0;
+
+#define S_RX              0
+#define S_GUARD           1
+#define S_TX              2
+#define S_GUARD_TIME_US   500UL  // 0.5ms guard，等 MASTER 切到 RX
 
 void setup()
 {
@@ -215,26 +250,43 @@ void setup()
 
 void loop()
 {
-    if (rxDone)
+    uint8_t buf[RF_PAYLOAD_LEN];
+
+    switch (sState)
     {
-        rxDone = false;
-        uint16_t seq = readSeq();
-        Serial.print("S_RX seq=");
-        Serial.println(seq);
+    case S_RX:
+        if (rxDone)
+        {
+            rxDone = false;
+            sSeq = readSeq();
+            Serial.print("S_RX seq=");
+            Serial.println(sSeq);
+            sEnterTime = micros();
+            sState = S_GUARD;
+        }
+        break;
 
-        // 回包
-        uint8_t buf[RF_PAYLOAD_LEN];
-        fillBuf(buf, seq);
-        txDone = false;
-        Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
-        waitTxDone();
-        Serial.print("S_TX seq=");
-        Serial.println(seq);
+    case S_GUARD:
+        if (micros() - sEnterTime >= S_GUARD_TIME_US)
+        {
+            fillBuf(buf, sSeq);
+            txDone = false;
+            Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
+            sState = S_TX;
+        }
+        break;
 
-        // 回到 RX
-        Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+    case S_TX:
+        if (txDone)
+        {
+            Serial.print("S_TX seq=");
+            Serial.println(sSeq);
+            Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+            sState = S_RX;
+        }
+        break;
     }
-    delay(1);
+    yield();
 }
 
 #endif
