@@ -8,6 +8,11 @@
 #define UNDEF_PIN (-1)
 #endif
 
+// 射频接收缓冲（需容纳 64 字节帧）
+#ifndef RXBuffSize
+#define RXBuffSize 64
+#endif
+
 // SX1281 SPI
 #define GPIO_PIN_NSS   15
 #define GPIO_PIN_MOSI  13

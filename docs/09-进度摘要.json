@@ -1,0 +1,155 @@
+{
+  "schema": "bayckrc-flrc-datalink-progress",
+  "generated": "2026-08-14",
+  "project": {
+    "name": "BAYCKRC-FLRC-DATALINK",
+    "goal": "自研 2.4GHz 半双工点对点透明 UART 数传固件",
+    "hardware": ["ESP8285", "SX1281", "Skyworks FEM", "BPF"],
+    "no_elrs_air_protocol": true,
+    "reuses": ["SX1280Driver", "RFAMP HAL"],
+    "layers": ["BOARD", "PHY", "FRAME", "TDD", "ARQ", "UART", "COMMAND", "CONFIG", "DIAG", "APP"],
+    "agent_plan": "docs/agents/agent0~agent9",
+    "final_goal": "MAVLink / QGroundControl"
+  },
+  "ports": {
+    "MASTER_A": "COM32",
+    "SLAVE_B": "COM7",
+    "note": "用户会变，以用户最新口述为准；历史值 A=COM7/B=COM22"
+  },
+  "hardware": {
+    "cpu_freq_mhz": 80,
+    "cpu_freq_warning": "160MHz 会破坏 UART",
+    "spi": { "NSS": 15, "MOSI": 13, "MISO": 12, "SCK": 14 },
+    "control": { "BUSY": 5, "DIO1": 4, "RST": 2 },
+    "fem": { "RX_EN": 9, "TX_EN": 10, "polarity": "HIGH-active(未实测,但工作)", "PA_ENABLE": "UNDEF_PIN" },
+    "led": 16,
+    "boot_pin": 0,
+    "uart0": { "TX": 1, "RX": 3 }
+  },
+  "rf_config": {
+    "mode": "FLRC",
+    "bitrate_kbps": 650,
+    "bt": 1.0,
+    "cr": "1/2",
+    "freq_hz": 2440000000,
+    "sync_word": "0x12345678",
+    "crc_seed": "0x1234",
+    "preamble": 32,
+    "packet_type": "FIXED_LENGTH",
+    "crc_bytes": 3,
+    "whitening": "disabled (buf[6]=0x08)"
+  },
+  "flrc_payload_constraint": {
+    "finding": "payload 必须是 4 的倍数且 ≤60 字节",
+    "evidence": { "16": "PASS", "48": "PASS", "60": "PASS", "63": "silent(失败)", "64": "CRC失败" },
+    "datasheet_claim": "6~127 字节(不适用于 32-bit 同步字 + CR 1/2)"
+  },
+  "frame": {
+    "total_len": 60,
+    "header_len": 12,
+    "payload_len": 48,
+    "magic": [186, 190],
+    "version": 1,
+    "types": { "DATA": 0, "KEEPALIVE": 1, "SYNC": 2 },
+    "offsets": { "magic": 0, "version": 2, "type": 3, "link_id": 4, "epoch": 5, "seq": 6, "ack": 8, "payload_len": 10, "reserved": 11, "payload": 12 }
+  },
+  "arq": {
+    "type": "Stop-and-Wait",
+    "max_retry": 3,
+    "struct": ["tx_seq:uint16", "expected_rx_seq:uint16", "last_rx_ack:uint16", "retry_count:uint8", "max_retry:uint8", "dropped:uint16"],
+    "functions": {
+      "arqInit": "初始化,清零 dropped",
+      "arqBuildTxFrame": "填 seq=tx_seq, ack=last_rx_ack(piggyback)",
+      "arqOnAck": "ack==tx_seq 时 tx_seq++ 且 retry_count=0",
+      "arqOnTimeout": "retry_count++; 若>max_retry: tx_seq++,retry_count=0,dropped++,return 0; 否则 return 1",
+      "arqRxProcess": "非DATA return 0; delta=(int16_t)(seq-expected); ==0 交付; >0 跳间隙交付(expected=seq+1); <0 重复重新ACK"
+    },
+    "seq_wrap": "用 (int16_t) 差值做环绕安全比较"
+  },
+  "tdd": {
+    "master_states": ["M_IDLE", "M_TX", "M_WAIT_RX"],
+    "slave_states": ["S_RX", "S_GUARD", "S_TX"],
+    "master_cycle_us": 100000,
+    "rx_timeout_us": 60000,
+    "slave_guard_us": 500,
+    "role": "MASTER 唯一时间源, SLAVE 禁止自主发射"
+  },
+  "boot_hook": {
+    "magic": "BAYCKRC:BOOT353\\n",
+    "ack": "BAYCKRC:BOOT353:OK\\r\\n",
+    "action": "ESP.rebootIntoUartDownloadMode()",
+    "header": "src/src/custom_radio/board/bayckrc_boot_cmd_elrs353.h"
+  },
+  "flash_tool": {
+    "script": "tools/portAssitance/bayckrc_flrc_flash_elrs353_fixed.py",
+    "commands": ["ports", "probe", "enter", "flash", "build-flash", "monitor"],
+    "flash_usage": "python ... flash -p PORT -f fw.bin [--manual-boot] [--flash-baud 115200]",
+    "probe_flag": "--no-stub (关键: 避免 flash_id 加载 stub 顶掉 ROM loader)",
+    "flash_baud": 115200,
+    "flash_baud_warning": "460800 在该 CH340 上不稳",
+    "esptool_version": "4.12.0",
+    "pyserial": "3.5"
+  },
+  "build": {
+    "platformio_ini": "src/platformio.ini (含 targets/custom_radio.ini)",
+    "envs": ["BAYCKRC_FLRC_RADIO_TX", "BAYCKRC_FLRC_RADIO_RX", "BAYCKRC_FLRC_RADIO_MASTER", "BAYCKRC_FLRC_RADIO_SLAVE"],
+    "build_src_filter": "+<custom_radio/> -<custom_radio/link/test_*.c>",
+    "cpu": "80000000L",
+    "ldscript": "eagle.flash.1m.ld",
+    "monitor_speed": 115200
+  },
+  "test_status": {
+    "frame_codec": "ALL TESTS PASSED (60字节帧)",
+    "arq": "ALL TESTS PASSED (含放弃副作用/跳间隙/端到端恢复/seq环绕)",
+    "gcc_path": "/c/develop/MinGW/w64devkit/bin/gcc.exe (需 export PATH)",
+    "hardware_verify": "MASTER/SLAVE 双向链路打通, seq 同步推进, 零超时零丢帧, RTT ~2.6ms"
+  },
+  "known_issues": [
+    {
+      "issue": "MASTER piggyback ack 恒为陈旧值(观察值 29)",
+      "severity": "无害",
+      "reason": "MASTER 单向发 DATA, SLAVE 只回 KEEPALIVE, MASTER 从未收 DATA"
+    },
+    {
+      "issue": "FLRC 63/64 字节 payload 不可用",
+      "status": "已规避(帧长 60)"
+    },
+    {
+      "issue": "retry=111 无限重试",
+      "status": "已修复(放弃时推进 tx_seq + 清零 retry_count)"
+    },
+    {
+      "issue": "SX1280 RX 超时(50ms)不触发 DIO1",
+      "severity": "非 bug",
+      "reason": "DIO1 掩码只含 TX_DONE|RX_DONE, 软件 60ms 超时分支正常"
+    }
+  ],
+  "next_steps": [
+    "实测丢包恢复: 断电 SLAVE 看 MASTER dropped 递增且不卡死, 恢复后重新同步",
+    "Agent 6 UART/Command: 460800 8N1, DATA MODE, +++BFR 进 COMMAND, AT 命令集",
+    "Agent 7 Diagnostics (丢帧计数/链路监控)",
+    "Agent 8 Integration, MAVLink/QGC, Agent 9 4-link"
+  ],
+  "constraints": [
+    "CPU 保持 80MHz, 勿改 160MHz",
+    "FLRC payload ≤60 且为 4 的倍数",
+    "烧录 115200, 探测 --no-stub",
+    "端口映射以用户最新口述为准",
+    "开发顺序 docs/08-开发顺序.md 冻结, 勿跳步",
+    "涉及设计决策(帧长/命令协议)先向用户说明"
+  ],
+  "git": {
+    "branch": "bayckrc-ground-mavlink",
+    "uncommitted": [
+      "src/lib/SX12xxDriverCommon/SX12xxDriverCommon.h",
+      "src/src/custom_radio/board/bayckrc_target.h",
+      "src/src/custom_radio/link/arq.c",
+      "src/src/custom_radio/link/frame_codec.h",
+      "src/src/custom_radio/link/test_frame_codec.c",
+      "src/src/custom_radio/link/test_arq.c",
+      "src/src/custom_radio/main.cpp",
+      "src/targets/custom_radio.ini"
+    ],
+    "untracked": ["tools/", "docs/09-进度摘要.md", "docs/09-进度摘要.json"]
+  }
+}

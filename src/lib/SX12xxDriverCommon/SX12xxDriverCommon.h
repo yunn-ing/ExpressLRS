@@ -35,7 +35,9 @@ public:
     bool (*RXdoneCallback)(rx_status crcFail); //function pointer for callback
     void (*TXdoneCallback)(); //function pointer for callback
 
+    #ifndef RXBuffSize
     #define RXBuffSize 16
+    #endif
     WORD_ALIGNED_ATTR uint8_t RXdataBuffer[RXBuffSize];
 
     ///////////Radio Variables////////

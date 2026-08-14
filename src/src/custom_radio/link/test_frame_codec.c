@@ -49,7 +49,7 @@ static void test_roundtrip(const char *name, uint16_t seq, uint16_t ack, const u
 
 int main(void)
 {
-    uint8_t payload52[52];
+    uint8_t payload48[48];
     uint8_t payload1[1] = {0xAA};
     int i;
 
@@ -59,27 +59,27 @@ int main(void)
     // payload=1
     test_roundtrip("payload=1", 101, 201, payload1, 1);
 
-    // payload=52
-    for (i = 0; i < 52; i++) payload52[i] = (uint8_t)i;
-    test_roundtrip("payload=52", 102, 202, payload52, 52);
+    // payload=48
+    for (i = 0; i < 48; i++) payload48[i] = (uint8_t)i;
+    test_roundtrip("payload=48", 102, 202, payload48, 48);
 
     // seq wrap: 65535
     test_roundtrip("seq=65535", 65535, 0, NULL, 0);
     // seq wrap: 0
     test_roundtrip("seq=0", 0, 65535, NULL, 0);
 
-    // 非法 payload 长度 53
+    // 非法 payload 长度 49
     {
         uint8_t buf[FRAME_TOTAL_LEN];
         Frame f;
         memset(&f, 0, sizeof(f));
         f.type = FRAME_TYPE_DATA;
-        f.payload_len = 53;  // 非法
-        frameEncode(buf, &f);  // encode 会截断到 52
+        f.payload_len = 49;  // 非法
+        frameEncode(buf, &f);  // encode 会截断到 48
         int r = frameDecode(buf, &f);
-        check(r == FRAME_DECODE_OK, "payload 超长被截断为52");
+        check(r == FRAME_DECODE_OK, "payload 超长被截断为48");
     }
-    // 手工构造 payload_len=53 的非法帧
+    // 手工构造 payload_len=49 的非法帧
     {
         uint8_t buf[FRAME_TOTAL_LEN];
         Frame f;
@@ -87,9 +87,9 @@ int main(void)
         buf[0] = FRAME_MAGIC_0;
         buf[1] = FRAME_MAGIC_1;
         buf[2] = FRAME_VERSION;
-        buf[10] = 53;  // 非法
+        buf[10] = 49;  // 非法
         int r = frameDecode(buf, &f);
-        check(r == FRAME_DECODE_ERR_PAYLOAD, "非法payload=53 解码报错");
+        check(r == FRAME_DECODE_ERR_PAYLOAD, "非法payload=49 解码报错");
     }
 
     // 错误 magic
@@ -115,7 +115,7 @@ int main(void)
         check(r == FRAME_DECODE_ERR_VERSION, "错误version 解码报错");
     }
 
-    // 随机 64B（合法头 + 随机 payload）
+    // 随机 60B（合法头 + 随机 payload）
     {
         uint8_t buf[FRAME_TOTAL_LEN];
         Frame f, g;
@@ -125,13 +125,13 @@ int main(void)
         f.epoch = 0xA5;
         f.seq = 0x1234;
         f.ack = 0x5678;
-        f.payload_len = 52;
-        for (i = 0; i < 52; i++) f.payload[i] = (uint8_t)(i * 7 + 13);
+        f.payload_len = 48;
+        for (i = 0; i < 48; i++) f.payload[i] = (uint8_t)(i * 7 + 13);
         frameEncode(buf, &f);
         int r = frameDecode(buf, &g);
-        check(r == FRAME_DECODE_OK, "随机64B round-trip");
+        check(r == FRAME_DECODE_OK, "随机60B round-trip");
         check(g.seq == 0x1234 && g.ack == 0x5678, "  随机 seq/ack");
-        check(memcmp(g.payload, f.payload, 52) == 0, "  随机 payload");
+        check(memcmp(g.payload, f.payload, 48) == 0, "  随机 payload");
     }
 
     // 全 00

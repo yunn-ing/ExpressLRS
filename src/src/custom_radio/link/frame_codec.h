@@ -5,9 +5,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define FRAME_TOTAL_LEN    64
+#define FRAME_TOTAL_LEN    60
 #define FRAME_HEADER_LEN   12
-#define FRAME_PAYLOAD_LEN  52
+#define FRAME_PAYLOAD_LEN  48
 
 #define FRAME_MAGIC_0      0xBA
 #define FRAME_MAGIC_1      0xBE

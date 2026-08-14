@@ -13,6 +13,7 @@ typedef struct
     uint16_t last_rx_ack;     // 最近收到的 ACK（用于 piggyback）
     uint8_t  retry_count;     // 当前重试次数
     uint8_t  max_retry;       // 最大重试次数
+    uint16_t dropped;         // 放弃（超最大重试）的帧数统计
 } Arq;
 
 #ifdef __cplusplus
@@ -29,13 +30,15 @@ void arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t len
 // 返回 1=当前帧已确认(可发新帧), 0=旧 ack(忽略)
 int arqOnAck(Arq *arq, uint16_t ack);
 
-// 超时：重试次数+1。返回 1=还有重试机会(应重传), 0=超过最大重试(放弃当前帧)
+// 超时：重试次数+1。返回 1=还有重试机会(应重传), 0=超过最大重试(放弃当前帧：
+// 推进 tx_seq、清零 retry_count、dropped++)
 int arqOnTimeout(Arq *arq);
 
-// 处理收到的数据帧：
+// 处理收到的数据帧（seq 比较用 16-bit 环绕安全的方式）：
 //   seq == expected_rx_seq：新数据，推进 expected，更新 last_rx_ack，返回 1(交付)
-//   seq < expected_rx_seq（重复/旧）：重新 ACK，返回 0(不交付)
-//   其他（乱序/超前）：返回 0(忽略)
+//   seq >  expected_rx_seq（间隙/超前）：发送端放弃了一些帧，跳间隙交付，expected=seq+1，返回 1
+//   seq <  expected_rx_seq（重复/旧）：重新 ACK，返回 0(不交付)
+//   非 DATA 帧：不交付、不改 last_rx_ack，返回 0
 int arqRxProcess(Arq *arq, const Frame *frame);
 
 // 是否还有待确认的帧（retry_count > 0 或未收到 ACK）

@@ -9,11 +9,14 @@ void arqInit(Arq *arq, uint8_t max_retry)
     arq->last_rx_ack = 0;
     arq->retry_count = 0;
     arq->max_retry = max_retry;
+    arq->dropped = 0;
 }
 
 void arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t len, uint8_t type)
 {
     frame->type = type;
+    frame->link_id = 0;
+    frame->epoch = 0;
     frame->seq = arq->tx_seq;
     frame->ack = arq->last_rx_ack;  // piggyback ACK
     frame->payload_len = len;
@@ -39,36 +42,45 @@ int arqOnTimeout(Arq *arq)
 {
     arq->retry_count++;
     if (arq->retry_count > arq->max_retry)
-        return 0;            // 超过最大重试，放弃
+    {
+        // 超过最大重试：放弃当前帧，推进 tx_seq、清零重试、丢帧计数+1
+        arq->tx_seq++;
+        arq->retry_count = 0;
+        arq->dropped++;
+        return 0;
+    }
     return 1;                // 还有重试机会
 }
 
 int arqRxProcess(Arq *arq, const Frame *frame)
 {
-    // 忽略非 DATA 帧（KEEPALIVE/SYNC 不含数据，不推进 expected）
+    // 非 DATA 帧（KEEPALIVE/SYNC）不含数据，不交付，也不修改 last_rx_ack
     if (frame->type != FRAME_TYPE_DATA)
     {
-        // 但还是要 ACK（piggyback 最新已确认的 seq）
-        arq->last_rx_ack = arq->expected_rx_seq - 1;
         return 0;
     }
 
-    if (frame->seq == arq->expected_rx_seq)
+    // 16-bit 环绕安全的差值：>0 表示 seq 超前于 expected，<0 表示 seq 落后于 expected
+    int16_t delta = (int16_t)(frame->seq - arq->expected_rx_seq);
+
+    if (delta == 0)
     {
         // 新数据
         arq->expected_rx_seq++;
         arq->last_rx_ack = frame->seq;
         return 1;            // 交付
     }
-    else if (frame->seq < arq->expected_rx_seq)
+    else if (delta > 0)
     {
-        // 重复/旧数据：重新 ACK，但不交付
+        // 间隙/超前：发送端放弃了一些帧，跳间隙交付
+        arq->expected_rx_seq = frame->seq + 1;
         arq->last_rx_ack = frame->seq;
-        return 0;
+        return 1;            // 交付
     }
     else
     {
-        // 乱序/超前：忽略（不 ACK，不交付）
+        // 重复/旧数据：重新 ACK，但不交付
+        arq->last_rx_ack = frame->seq;
         return 0;
     }
 }
