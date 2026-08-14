@@ -1,6 +1,5 @@
 // BAYCKRC-FLRC-DATALINK
-// Agent 2：FLRC PHY 单方向测试
-// 板 A = TX 角色（每 100ms 发 16 字节），板 B = RX 角色（永久接收）
+// 角色：TX(单向发) / RX(单向收) / MASTER(Ping-Pong 主) / SLAVE(Ping-Pong 从)
 
 #include <Arduino.h>
 #include "board/bayckrc_board.h"
@@ -14,18 +13,19 @@ SX1280Driver Radio;
 #define RF_SYNC_WORD    0x12345678UL
 #define RF_CRC_SEED     0x1234
 
-static volatile bool rfDone = false;
+static volatile bool txDone = false;
+static volatile bool rxDone = false;
 
 static ICACHE_RAM_ATTR bool onRxDone(uint8_t status)
 {
     (void)status;
-    rfDone = true;
+    rxDone = true;
     return true;
 }
 
 static ICACHE_RAM_ATTR void onTxDone()
 {
-    rfDone = true;
+    txDone = true;
 }
 
 static void configFlrc()
@@ -45,6 +45,29 @@ static void configFlrc()
     );
 }
 
+static void fillBuf(uint8_t *buf, uint16_t seq)
+{
+    buf[0] = 0xBA;
+    buf[1] = 0xBE;
+    buf[2] = (uint8_t)(seq >> 8);
+    buf[3] = (uint8_t)(seq & 0xFF);
+    for (int i = 4; i < RF_PAYLOAD_LEN; i++)
+        buf[i] = (uint8_t)(i - 4);
+}
+
+static uint16_t readSeq()
+{
+    return ((uint16_t)Radio.RXdataBuffer[2] << 8) | Radio.RXdataBuffer[3];
+}
+
+static void waitTxDone()
+{
+    uint32_t t0 = millis();
+    while (!txDone && (millis() - t0 < 50))
+        yield();
+}
+
+// ===================== 单向 TX =====================
 #ifdef RADIO_ROLE_TX
 
 static uint16_t txSeq = 0;
@@ -56,11 +79,8 @@ void setup()
     Serial.println("BFR BOOT TX");
     pinMode(PIN_LED, OUTPUT);
 
-    bool ok = Radio.Begin(2400000000UL, 2500000000UL);
-    Serial.print("RADIO=");
-    Serial.println(ok ? "OK" : "FAIL");
-    if (!ok) return;
-
+    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    Serial.println("RADIO=OK");
     configFlrc();
     Radio.TXdoneCallback = onTxDone;
     Serial.println("TX_READY");
@@ -68,19 +88,12 @@ void setup()
 
 void loop()
 {
-    static uint8_t buf[RF_PAYLOAD_LEN];
-    buf[0] = 0xBA;
-    buf[1] = 0xBE;
-    buf[2] = (uint8_t)(txSeq >> 8);
-    buf[3] = (uint8_t)(txSeq & 0xFF);
-    for (int i = 4; i < RF_PAYLOAD_LEN; i++)
-        buf[i] = (uint8_t)(i - 4);
+    uint8_t buf[RF_PAYLOAD_LEN];
+    fillBuf(buf, txSeq);
 
-    rfDone = false;
+    txDone = false;
     Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
-    uint32_t t0 = millis();
-    while (!rfDone && (millis() - t0 < 50))
-        yield();
+    waitTxDone();
 
     Serial.print("TX seq=");
     Serial.println(txSeq);
@@ -90,7 +103,8 @@ void loop()
     delay(100);
 }
 
-#else // RADIO_ROLE_RX
+// ===================== 单向 RX =====================
+#elif defined(RADIO_ROLE_RX)
 
 void setup()
 {
@@ -99,11 +113,8 @@ void setup()
     Serial.println("BFR BOOT RX");
     pinMode(PIN_LED, OUTPUT);
 
-    bool ok = Radio.Begin(2400000000UL, 2500000000UL);
-    Serial.print("RADIO=");
-    Serial.println(ok ? "OK" : "FAIL");
-    if (!ok) return;
-
+    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    Serial.println("RADIO=OK");
     configFlrc();
     Radio.RXdoneCallback = onRxDone;
     Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
@@ -112,20 +123,116 @@ void setup()
 
 void loop()
 {
-    if (rfDone)
+    if (rxDone)
     {
-        rfDone = false;
+        rxDone = false;
         Radio.GetLastPacketStats();
-        uint16_t seq = ((uint16_t)Radio.RXdataBuffer[2] << 8) | Radio.RXdataBuffer[3];
-        int8_t rssi = Radio.LastPacketRSSI;
-
         Serial.print("RX seq=");
-        Serial.print(seq);
+        Serial.print(readSeq());
         Serial.print(" RSSI=");
-        Serial.println(rssi);
-
+        Serial.println(Radio.LastPacketRSSI);
         digitalWrite(PIN_LED, !digitalRead(PIN_LED));
-        // 连续 RX 模式，无需重启接收
+    }
+    delay(1);
+}
+
+// ===================== Ping-Pong MASTER =====================
+#elif defined(RADIO_ROLE_MASTER)
+
+static uint16_t mSeq = 0;
+
+void setup()
+{
+    Serial.begin(115200);
+    delay(100);
+    Serial.println("BFR BOOT MASTER");
+    pinMode(PIN_LED, OUTPUT);
+
+    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    Serial.println("RADIO=OK");
+    configFlrc();
+    Radio.TXdoneCallback = onTxDone;
+    Radio.RXdoneCallback = onRxDone;
+    Serial.println("MASTER_READY");
+}
+
+void loop()
+{
+    uint8_t buf[RF_PAYLOAD_LEN];
+    fillBuf(buf, mSeq);
+
+    // 1. TX
+    txDone = false;
+    Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
+    waitTxDone();
+    Serial.print("M_TX seq=");
+    Serial.println(mSeq);
+
+    // 2. RX 等待回包（软件超时 60ms）
+    rxDone = false;
+    uint32_t t0 = micros();
+    Radio.RXnb(SX1280_MODE_RX, 50000);
+    uint32_t t1 = millis();
+    while (!rxDone && (millis() - t1 < 60))
+        yield();
+    uint32_t rtt = micros() - t0;
+
+    if (rxDone)
+    {
+        Serial.print("M_RX seq=");
+        Serial.print(readSeq());
+        Serial.print(" RTT=");
+        Serial.println(rtt);
+    }
+    else
+    {
+        Serial.print("M_TIMEOUT seq=");
+        Serial.println(mSeq);
+    }
+
+    mSeq++;
+    delay(100);
+}
+
+// ===================== Ping-Pong SLAVE =====================
+#elif defined(RADIO_ROLE_SLAVE)
+
+void setup()
+{
+    Serial.begin(115200);
+    delay(100);
+    Serial.println("BFR BOOT SLAVE");
+    pinMode(PIN_LED, OUTPUT);
+
+    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    Serial.println("RADIO=OK");
+    configFlrc();
+    Radio.TXdoneCallback = onTxDone;
+    Radio.RXdoneCallback = onRxDone;
+    Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+    Serial.println("SLAVE_READY");
+}
+
+void loop()
+{
+    if (rxDone)
+    {
+        rxDone = false;
+        uint16_t seq = readSeq();
+        Serial.print("S_RX seq=");
+        Serial.println(seq);
+
+        // 回包
+        uint8_t buf[RF_PAYLOAD_LEN];
+        fillBuf(buf, seq);
+        txDone = false;
+        Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
+        waitTxDone();
+        Serial.print("S_TX seq=");
+        Serial.println(seq);
+
+        // 回到 RX
+        Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
     }
     delay(1);
 }
