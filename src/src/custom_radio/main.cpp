@@ -97,4 +97,7 @@ void loop()
     digitalWrite(PIN_LED, LOW);
     tracePush(EV_LED_OFF, 0);
     delay(500);
+
+    // 心跳输出（验证串口用，后续可移除）
+    Serial.println("ALIVE");
 }
