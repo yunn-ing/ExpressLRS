@@ -116,9 +116,15 @@
   },
   "radio_test_tool": {
     "script": "tools/radio_test.py",
-    "commands": ["prbs", "capture", "bench", "stat", "ping", "selftest"],
+    "commands": ["prbs", "capture", "bench", "stat", "ping", "selftest", "bidir"],
     "prbs": "xorshift32 两端同种子",
+    "bidir": "双向同时发收(两端独立种子 + 限速注入, --rate 默认 5000 B/s)",
     "stat_behavior": "读 AT+STAT? 后自动发 ATO 回 DATA 模式"
+  },
+  "mavlink_stub_tool": {
+    "dir": "tools/mavlink_stub",
+    "mavlink_stub_py": "模拟飞控(MAVLink2), 连 SLAVE 侧发 HEARTBEAT/遥测, 应答 PING/PARAM/COMMAND/mission, 默认 --port COM7 --baud 115200",
+    "mavlink_send_cmd_py": "从 MASTER 侧发 PING/PARAM_REQUEST/COMMAND_LONG 验证命令通道, 默认 --port COM32 --baud 115200"
   },
   "build": {
     "platformio_ini": "src/platformio.ini",
@@ -170,6 +176,15 @@
       "verified": ["HEARTBEAT", "PARAM_REQUEST_LIST->PARAM_VALUE", "PARAM_REQUEST_READ", "COMMAND_LONG->COMMAND_ACK", "AUTOPILOT_VERSION", "PING", "遥测 ATTITUDE/GPS/VFR_HUD"],
       "qgc_result": "QGC 连 COM32 看到 sysid=1 载具, roll/pitch 在动",
       "note": "端口映射曾误为 A=COM22/B=COM32 导致上行不通; 正确 A=COM32/B=COM7"
+    },
+    "agent8_loss_recovery": {
+      "date": "2026-08-15",
+      "result": "PASS",
+      "change": "epoch 会话计数重同步: arq 加 epoch/last_rx_epoch, 接收端检测对端 epoch 变化跳 expected=seq 重同步; main.cpp 用 analogRead(A0) 噪声初始化随机 epoch",
+      "power_off": { "result": "MASTER 持续重发 TIMEOUT+384 RETRY+1216, DROP=0 不丢帧" },
+      "recover_before_epoch": "恢复后死锁(RETRY 持续 +2427/5s)",
+      "recover_after_epoch": "恢复后 RETRY 停止(+0) TIMEOUT 几乎停止(+2), 重新同步成功",
+      "recover_transfer": "双向 bidir 3000 字节 byte-perfect 100% 0 错误"
     }
   },
   "known_issues": [
@@ -179,7 +194,8 @@
     { "issue": "SX1280 RX 超时(50ms)不触发 DIO1", "severity": "非 bug" },
     { "issue": "SLAVE 近距离 ~1次/帧 CRC 错误(21次/22帧, 0 数据丢失)", "severity": "RF 表征, 待长距离确认", "reason": "强信号 FLRC 同步字虚假触发" },
     { "issue": "吞吐 ~125 B/s", "severity": "已解决", "result": "单向 89.21 kbps, 对称 TDD 双向各 37.23 kbps, 均超 2500 B/s 目标" },
-    { "issue": "SLAVE 重启后 seq 失步死锁", "status": "已修复(epoch 会话重同步)", "result": "实测恢复后 RETRY 停止(+0), 之前无 epoch 是 +2427/5s" }
+    { "issue": "SLAVE 重启后 seq 失步死锁", "status": "已修复(epoch 会话重同步)", "result": "实测恢复后 RETRY 停止(+0), 之前无 epoch 是 +2427/5s" },
+    { "issue": "有遮挡环境链路恶化", "severity": "RF 表征(已知#5加剧)", "result": "1~3米有遮挡时 RSSI MIN -80~-89dBm, CRC_ERR 暴增到数十~百余, 吞吐掉到 ~380~818 B/s; 测试需低注入速率避免 txFifo 溢出" }
   ],
   "next_steps": [
     "8h Reliability 长期可靠性验收",
@@ -195,18 +211,20 @@
   ],
   "design_decisions": {
     "baud": "暂留 115200",
-    "direction": "先单向 MASTER→SLAVE",
+    "direction": "双向对称 TDD (MASTER↔SLAVE)",
     "persistence": "内存 stub",
-    "runtime_reconfig": "AT 只写值, 不重配 RF"
+    "runtime_reconfig": "AT 只写值, 不重配 RF",
+    "arq": "Go-Back-N 滑动窗口 + 纯 GBN 严格按序 + 不放弃 + epoch 会话重同步"
   },
   "git": {
     "branch": "bayckrc-ground-mavlink",
     "recent_commits": [
-      "d2d37140 Agent 7 硬件验收 + radio_test stat 退出命令模式",
-      "b4b4e0f4 Agent 7: Diagnostics (RadioStats + AT+STAT? + PC 测试工具)",
-      "33d30e44 Agent 6: UART/Command + 单元测试",
-      "26a1b4f2 忽略 PC 测试编译产物与 Python 缓存",
-      "0b475804 Agent 5 收尾: ARQ 放弃语义 + 帧长 64→60 + Boot + 烧录工具"
+      "f6a5056a 修复 SLAVE 重启后 seq 失步死锁: epoch 会话计数重同步",
+      "51388400 Agent 8 第三步: MAVLink/QGC 验证",
+      "05ea3bf5 Agent 8 第二步: 对称 TDD 双向同时传输",
+      "b841fc25 Agent 8 第一步收尾: 记录 10MB byte-perfect 结果",
+      "76347367 Agent 8 第一步: Go-Back-N 滑动窗口 ARQ, 吞吐 89 kbps 达标",
+      "bce30d1b 重构进度摘要: 无损压缩至 Agent 7 + 硬件验收, 同步 JSON"
     ],
     "uncommitted": ["操作指南.md (用户文档, 未提交)"]
   }
