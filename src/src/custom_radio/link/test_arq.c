@@ -223,6 +223,97 @@ static void test_bidirectional_piggyback(void)
     check(b.send_base == 2, "B send_base=2");
 }
 
+// 接收端重启：rx 重新 arqInit 后 last_rx_epoch 归零，收到对端同 epoch 帧，检测 epoch 变化跳 expected 重新同步
+static void test_epoch_rx_reset(void)
+{
+    Arq tx, rx;
+    arqInit(&tx, 3, 8);
+    arqInit(&rx, 3, 8);
+    tx.epoch = 7;  // 对端会话 ID
+
+    Frame f;
+    uint8_t p = 0xAA;
+    int i;
+
+    // tx 发 seq=0,1,2,3,4（epoch=7）
+    for (i = 0; i < 5; i++)
+    {
+        arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    }
+    // rx 只收到 seq=0,1,2（seq=3,4 在空中/丢失）
+    for (i = 0; i < 3; i++)
+    {
+        uint8_t d = (uint8_t)i;
+        Frame g;
+        memset(&g, 0, sizeof(g));
+        g.type = FRAME_TYPE_DATA;
+        g.seq = (uint16_t)i;
+        g.epoch = 7;
+        g.payload_len = 1;
+        check(arqRxProcess(&rx, &g) == 1, "rx 正常交付 seq");
+    }
+    check(rx.expected_rx_seq == 3, "rx expected=3");
+
+    // 模拟 rx 重启：重新 arqInit（expected=0, last_rx_epoch=0）
+    arqInit(&rx, 3, 8);
+
+    // tx 重发 seq=3（epoch 仍 7）
+    Frame g;
+    memset(&g, 0, sizeof(g));
+    g.type = FRAME_TYPE_DATA;
+    g.seq = 3;
+    g.epoch = 7;
+    g.payload_len = 1;
+    // 旧逻辑：seq=3 vs expected=0 -> 乱序丢弃。新逻辑：epoch 变化跳 expected=3 交付
+    check(arqRxProcess(&rx, &g) == 1, "rx 重启后靠 epoch 跳 expected 交付 seq=3");
+    check(rx.expected_rx_seq == 4, "rx expected=4");
+}
+
+// 发送端重启：tx 重新 arqInit 后 epoch 变化、seq 归零，rx 检测 epoch 变化跳 expected
+static void test_epoch_tx_reset(void)
+{
+    Arq tx, rx;
+    arqInit(&tx, 3, 8);
+    arqInit(&rx, 3, 8);
+    tx.epoch = 7;
+
+    Frame f;
+    uint8_t p = 0xAA;
+    int i;
+
+    for (i = 0; i < 5; i++)
+    {
+        arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    }
+    for (i = 0; i < 5; i++)
+    {
+        uint8_t d = (uint8_t)i;
+        Frame g;
+        memset(&g, 0, sizeof(g));
+        g.type = FRAME_TYPE_DATA;
+        g.seq = (uint16_t)i;
+        g.epoch = 7;
+        g.payload_len = 1;
+        arqRxProcess(&rx, &g);
+    }
+    check(rx.expected_rx_seq == 5, "rx expected=5");
+
+    // 模拟 tx 重启：epoch 变为 42，seq 归零
+    arqInit(&tx, 3, 8);
+    tx.epoch = 42;
+    arqBuildTxFrame(&tx, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(f.seq == 0 && f.epoch == 42, "tx 重启后 seq=0 epoch=42");
+
+    Frame g;
+    memset(&g, 0, sizeof(g));
+    g.type = FRAME_TYPE_DATA;
+    g.seq = 0;
+    g.epoch = 42;
+    g.payload_len = 1;
+    check(arqRxProcess(&rx, &g) == 1, "rx 检测 epoch 变化跳 expected 交付 seq=0");
+    check(rx.expected_rx_seq == 1, "rx expected=1");
+}
+
 int main(void)
 {
     test_basic_window();
@@ -235,6 +326,8 @@ int main(void)
     test_seq_wrap();
     test_rx_seq_wrap();
     test_bidirectional_piggyback();
+    test_epoch_rx_reset();
+    test_epoch_tx_reset();
 
     printf("\n%s\n", g_fail == 0 ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return g_fail == 0 ? 0 : 1;

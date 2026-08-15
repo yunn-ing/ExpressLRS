@@ -11,6 +11,8 @@ void arqInit(Arq *arq, uint8_t max_retry, uint8_t window)
     arq->retry_count = 0;
     arq->max_retry = max_retry;
     arq->dropped = 0;
+    arq->epoch = 1;           // 默认会话 1；调用方可用随机值覆盖（重启后变化）
+    arq->last_rx_epoch = 0;   // 0 = 尚未同步到对端
 }
 
 int arqCanSend(const Arq *arq)
@@ -28,7 +30,7 @@ uint16_t arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t
 {
     frame->type = type;
     frame->link_id = 0;
-    frame->epoch = 0;
+    frame->epoch = arq->epoch;         // 本端会话 ID
     frame->seq = arq->next_seq;
     frame->ack = arq->expected_rx_seq;  // piggyback 累积 ACK（双向共用）
     frame->payload_len = len;
@@ -46,7 +48,7 @@ void arqBuildAckFrame(Arq *arq, Frame *frame)
 {
     frame->type = FRAME_TYPE_KEEPALIVE;
     frame->link_id = 0;
-    frame->epoch = 0;
+    frame->epoch = arq->epoch;         // 本端会话 ID
     frame->seq = arq->next_seq;
     frame->ack = arq->expected_rx_seq;  // 累积 ack：seq < expected 已全部确认
     frame->payload_len = 0;
@@ -89,6 +91,13 @@ int arqRxProcess(Arq *arq, const Frame *frame)
     if (frame->type != FRAME_TYPE_DATA)
     {
         return 0;
+    }
+
+    // 对端 epoch 变化（新会话/重启）→ 重新同步到对端当前 seq，丢弃旧会话进度
+    if (frame->epoch != arq->last_rx_epoch)
+    {
+        arq->last_rx_epoch = frame->epoch;
+        arq->expected_rx_seq = frame->seq;
     }
 
     // 纯 Go-Back-N：只按序交付。seq==expected 交付并推进，否则（乱序超前或重复）丢弃。

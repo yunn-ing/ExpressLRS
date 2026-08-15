@@ -66,6 +66,14 @@ static void configFlrc()
     );
 }
 
+// 随机会话 epoch（重启后变化，用于对端检测重启并重新同步）
+static uint8_t randomEpoch(void)
+{
+    randomSeed(analogRead(A0));  // 浮空 ADC 噪声做随机种子（重启后变化）
+    uint8_t e = (uint8_t)random(1, 256);
+    return (e == 0) ? 1 : e;  // 0 保留为"未同步"标记
+}
+
 static void fillBuf(uint8_t *buf, uint16_t seq)
 {
     buf[0] = 0xBA;
@@ -246,6 +254,7 @@ void setup()
     Serial.println("RADIO=OK");
     configFlrc();
     arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
+    arq.epoch = randomEpoch();  // 随机会话 ID，重启后变化
     bfifoInit(&txFifo);
     bfifoInit(&rxFifo);
     cfgInit(&cfg);
@@ -452,6 +461,7 @@ void setup()
     Serial.println("RADIO=OK");
     configFlrc();
     arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
+    arq.epoch = randomEpoch();  // 随机会话 ID，重启后变化
     bfifoInit(&txFifo);
     bfifoInit(&rxFifo);
     cfgInit(&cfg);

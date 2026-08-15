@@ -16,6 +16,8 @@ typedef struct
     uint8_t  retry_count;     // 当前整窗口重发次数
     uint8_t  max_retry;       // 最大整窗口重发次数（超过后持续重发，仅计数）
     uint16_t dropped;         // 超限重发事件统计（诊断，不代表丢帧）
+    uint8_t  epoch;           // 本端会话 ID（随机初始化，重启后变化；发送时填入帧头）
+    uint8_t  last_rx_epoch;   // 上次收到的对端 epoch（0=未同步；变化则跳 expected 重新同步）
 } Arq;
 
 #ifdef __cplusplus
@@ -46,6 +48,7 @@ int arqOnAck(Arq *arq, uint16_t ack);
 int arqOnTimeout(Arq *arq);
 
 // 处理收到的数据帧（纯 Go-Back-N，严格按序，16-bit 环绕安全比较）：
+//   对端 epoch 变化（新会话/重启）→ 跳 expected_rx_seq = frame.seq 重新同步，更新 last_rx_epoch
 //   seq == expected_rx_seq：新数据，推进 expected_rx_seq，返回 1(交付)
 //   seq != expected_rx_seq（乱序超前或重复）：丢弃、不交付，返回 0
 //   非 DATA 帧：不交付、不改 expected_rx_seq，返回 0
