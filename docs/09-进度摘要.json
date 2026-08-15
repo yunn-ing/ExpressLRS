@@ -14,8 +14,13 @@
   },
   "ports": {
     "MASTER_A": "COM32",
-    "SLAVE_B": "COM7",
+    "SLAVE_B": "COM22",
     "note": "用户会变，以用户最新口述为准"
+  },
+  "deployment": {
+    "ground_end": "B 板 (SLAVE) = COM22, 接 QGC",
+    "air_end": "A 板 (MASTER) = COM32, 接飞控/PX4",
+    "note": "数传链路双向透明, MASTER/SLAVE 只决定 TDD 轮转主导, 不影响数据透传方向"
   },
   "hardware": {
     "cpu_freq_mhz": 80,
