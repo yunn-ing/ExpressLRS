@@ -7,7 +7,6 @@ void arqInit(Arq *arq, uint8_t max_retry, uint8_t window)
     arq->send_base = 0;
     arq->next_seq = 0;
     arq->expected_rx_seq = 0;
-    arq->last_rx_ack = 0;
     arq->window = window;
     arq->retry_count = 0;
     arq->max_retry = max_retry;
@@ -31,7 +30,7 @@ uint16_t arqBuildTxFrame(Arq *arq, Frame *frame, const uint8_t *payload, uint8_t
     frame->link_id = 0;
     frame->epoch = 0;
     frame->seq = arq->next_seq;
-    frame->ack = arq->last_rx_ack;  // piggyback ACK
+    frame->ack = arq->expected_rx_seq;  // piggyback 累积 ACK（双向共用）
     frame->payload_len = len;
     frame->flags = flags;
     if (len > 0 && payload != NULL)
@@ -86,7 +85,7 @@ int arqOnTimeout(Arq *arq)
 
 int arqRxProcess(Arq *arq, const Frame *frame)
 {
-    // 非 DATA 帧（KEEPALIVE/SYNC）不含数据，不交付，也不修改 last_rx_ack
+    // 非 DATA 帧（KEEPALIVE/SYNC）不含数据，不交付，也不修改 expected_rx_seq
     if (frame->type != FRAME_TYPE_DATA)
     {
         return 0;
@@ -99,7 +98,6 @@ int arqRxProcess(Arq *arq, const Frame *frame)
     if (delta == 0)
     {
         arq->expected_rx_seq++;
-        arq->last_rx_ack = frame->seq;
         return 1;            // 交付
     }
     return 0;                // 乱序/重复：丢弃，累积 ack 不变

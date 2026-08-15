@@ -266,6 +266,89 @@ def cmd_selftest(args):
     sys.exit(0 if ok else 1)
 
 
+def cmd_bidir(args):
+    """双向同时传输: A 发 seed1、B 发 seed2，各自收对端并做 byte-perfect 校验。"""
+    a = open_port(args.aport, args.baud)
+    b = open_port(args.bport, args.baud, timeout=1.0)
+
+    # A 发 seed1，B 发 seed2；A 收到的是 B 发的(seed2)，B 收到的是 A 发的(seed1)
+    prbs_a_tx = Prbs(0x11111111)
+    prbs_b_tx = Prbs(0x22222222)
+    prbs_a_rx = Prbs(0x22222222)
+    prbs_b_rx = Prbs(0x11111111)
+
+    n = args.n
+    a_tx = b_tx = a_rx = b_rx = a_err = b_err = 0
+
+    # 注入限速：对称 TDD 每方向吞吐 ~46 kbps，全速灌会撑爆 1024B txFifo 导致丢字节
+    rate = args.rate
+    chunk = args.chunk
+
+    t0 = time.time()
+    next_a_tx = next_b_tx = t0
+
+    while a_tx < n or b_tx < n:
+        now = time.time()
+        if a_tx < n and now >= next_a_tx:
+            m = min(chunk, n - a_tx)
+            buf = bytearray()
+            for _ in range(m):
+                buf.append(prbs_a_tx.next())
+            a.write(buf)
+            a_tx += m
+            next_a_tx = now + m / rate
+        if b_tx < n and now >= next_b_tx:
+            m = min(chunk, n - b_tx)
+            buf = bytearray()
+            for _ in range(m):
+                buf.append(prbs_b_tx.next())
+            b.write(buf)
+            b_tx += m
+            next_b_tx = now + m / rate
+        while a.in_waiting and a_rx < n:
+            c = a.read(1)
+            if c:
+                a_rx += 1
+                if c[0] != prbs_a_rx.next():
+                    a_err += 1
+        while b.in_waiting and b_rx < n:
+            c = b.read(1)
+            if c:
+                b_rx += 1
+                if c[0] != prbs_b_rx.next():
+                    b_err += 1
+        time.sleep(0.0005)
+
+    a.flush()
+    b.flush()
+    # 收尾：发完后继续读，直到收满或超时
+    t_deadline = time.time() + max(5.0, n / rate * 2.0)
+    while (a_rx < n or b_rx < n) and time.time() < t_deadline:
+        while a.in_waiting and a_rx < n:
+            c = a.read(1)
+            if c:
+                a_rx += 1
+                if c[0] != prbs_a_rx.next():
+                    a_err += 1
+        while b.in_waiting and b_rx < n:
+            c = b.read(1)
+            if c:
+                b_rx += 1
+                if c[0] != prbs_b_rx.next():
+                    b_err += 1
+        time.sleep(0.001)
+
+    dt = time.time() - t0
+    print(f"DIR A->B (下行 MASTER→SLAVE): TX={a_tx} RX={b_rx} ERR={b_err} GOODPUT={100.0 * (b_rx - b_err) / max(b_rx, 1):.3f}%")
+    print(f"DIR B->A (上行 SLAVE→MASTER): TX={b_tx} RX={a_rx} ERR={a_err} GOODPUT={100.0 * (a_rx - a_err) / max(a_rx, 1):.3f}%")
+    print(f"THROUGHPUT_A2B={fmt_bps(b_rx, dt)}")
+    print(f"THROUGHPUT_B2A={fmt_bps(a_rx, dt)}")
+    print(f"DURATION={dt:.3f}s")
+    report_csv(args.csv, [{"event": "bidir", "a_tx": a_tx, "b_rx": b_rx, "b_err": b_err, "b_tx": b_tx, "a_rx": a_rx, "a_err": a_err, "duration": f"{dt:.3f}"}])
+    a.close()
+    b.close()
+
+
 # --------------------------------------------------------------- main ----
 
 def main():
@@ -294,6 +377,15 @@ def main():
     sp = sub.add_parser("selftest")
     sp.add_argument("--n", type=int, default=1000000)
 
+    sp = sub.add_parser("bidir")
+    sp.add_argument("aport")
+    sp.add_argument("bport")
+    sp.add_argument("--baud", type=int, default=115200)
+    sp.add_argument("--n", type=int, default=1000000)
+    sp.add_argument("--rate", type=int, default=5000, help="每方向注入速率 B/s（对称 TDD 下勿超 ~46k）")
+    sp.add_argument("--chunk", type=int, default=48, help="每块字节数")
+    sp.add_argument("--csv")
+
     args = p.parse_args()
     {
         "prbs": cmd_prbs,
@@ -302,6 +394,7 @@ def main():
         "stat": cmd_stat,
         "ping": cmd_ping,
         "selftest": cmd_selftest,
+        "bidir": cmd_bidir,
     }[args.cmd](args)
 
 

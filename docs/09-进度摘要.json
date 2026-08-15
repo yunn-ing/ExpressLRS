@@ -54,37 +54,37 @@
     "offsets": { "magic": 0, "version": 2, "type": 3, "link_id": 4, "epoch": 5, "seq": 6, "ack": 8, "payload_len": 10, "flags": 11, "payload": 12 }
   },
   "arq": {
-    "type": "Go-Back-N 滑动窗口 (半双工)",
+    "type": "Go-Back-N 滑动窗口 (半双工, 双向 piggyback)",
     "window": 8,
     "max_retry": 3,
-    "struct": ["send_base:uint16", "next_seq:uint16", "expected_rx_seq:uint16", "last_rx_ack:uint16", "window:uint8", "retry_count:uint8", "max_retry:uint8", "dropped:uint16"],
+    "struct": ["send_base:uint16", "next_seq:uint16", "expected_rx_seq:uint16", "window:uint8", "retry_count:uint8", "max_retry:uint8", "dropped:uint16"],
     "functions": {
       "arqInit": "初始化 (max_retry, window)",
       "arqCanSend": "窗口是否还有空位 (next_seq-send_base<window)",
       "arqOutstanding": "窗口内未确认帧数",
-      "arqBuildTxFrame": "seq=next_seq(发送即推进), ack=last_rx_ack, flags 参数; 返回 seq",
-      "arqBuildAckFrame": "KEEPALIVE, ack=expected_rx_seq (累积确认)",
+      "arqBuildTxFrame": "seq=next_seq(发送即推进), ack=expected_rx_seq(piggyback 累积 ACK), flags 参数; 返回 seq",
+      "arqBuildAckFrame": "KEEPALIVE, ack=expected_rx_seq (累积确认/空轮转帧)",
       "arqOnAck": "累积确认 send_base=ack(钳制窗口内), 返回确认帧数, 清零 retry_count",
       "arqOnTimeout": "retry_count++; 超限 dropped++ 但不放弃(持续重发保 byte-perfect); 总是返回 1",
       "arqRxProcess": "纯 GBN 严格按序: delta==0 交付 expected++; 否则丢弃(乱序/重复, 不跳间隙)"
     },
     "seq_wrap": "(int16_t) 差值环绕安全比较",
-    "window_cache": "MASTER txWindow[8][60] 按 seq&7 索引, GBN 重发复用",
-    "note": "纯 GBN 严格按序(去掉跳间隙交付), 否则与整窗口重发冲突导致丢帧"
+    "window_cache": "两端各 txWindow[8][60] 按 seq&7 索引, GBN 重发复用",
+    "note": "纯 GBN 严格按序 + 双向 piggyback(ack 统一 expected_rx_seq, 删 last_rx_ack)"
   },
   "tdd": {
-    "master_states": ["M_IDLE", "M_TX", "M_WAIT_ACK"],
-    "slave_states": ["S_RX", "S_GUARD", "S_TX"],
+    "master_states": ["M_DOWN_TX", "M_UP_RX"],
+    "slave_states": ["S_DOWN_RX", "S_GUARD", "S_UP_TX"],
     "rx_timeout_us": 10000,
-    "slave_guard_us": 500,
+    "slave_guard_us": 2000,
     "role": "MASTER 唯一时间源, SLAVE 禁止自主发射",
-    "note": "MASTER 去固定周期门控, burst 逐帧发送(每帧等 TX_DONE), 满窗/数据空则 END_BURST 切 RX 等累积 ACK"
+    "note": "对称 TDD: MASTER 下行 burst → SLAVE 上行 burst 轮流; MASTER M_UP_RX 用 RX_CONT 收上行多帧; SLAVE 2ms GUARD 等 MASTER 切 RX; 双向 ACK 由对方 burst 帧 piggyback"
   },
   "uart_command": {
     "baud": 115200,
     "baud_note": "暂留 115200, 460800 留待集成阶段",
     "data_mode": "UART bytes → TX FIFO → RF; RF → RX FIFO → UART",
-    "direction": "先单向 MASTER→SLAVE (反向留待后续)",
+    "direction": "双向对称 TDD (MASTER↔SLAVE)",
     "escape_seq": "+++BFR",
     "guard_ms": 500,
     "command_set": ["AT", "ATI", "AT+MODE?", "AT+MODE=IDLE|LINK", "AT+ROLE?", "AT+ROLE=MASTER|SLAVE", "AT+FREQ?", "AT+FREQ=<Hz>", "AT+PROFILE?", "AT+PROFILE=SAFE|NORMAL|FAST", "AT+POWER?", "AT+POWER=<0..15>", "AT+LINKID?", "AT+LINKID=<0..255>", "AT+STAT?", "AT+SAVE", "AT+DEFAULT", "AT+RESET", "ATO"]
@@ -151,18 +151,28 @@
       "master_stats": { "TX_UART": 1100000, "TX_RF": 29872, "RX_RF": 16028, "CRC_ERR": 1, "TIMEOUT": 1, "RETRY": 4, "DUP": 0, "DROP": 0, "TX_FIFO_HW": 203, "RESYNC": 0 },
       "slave_stats": { "RX_UART": 1100000, "TX_RF": 16029, "RX_RF": 29871, "CRC_ERR": 2, "DUP": 3, "DROP": 0, "RX_FIFO_HW": 48, "RESYNC": 0 },
       "conclusion": "吞吐 89 kbps 已达 UART 115200 物理上限(92160 bps), 超出 2500 B/s 目标 4.5 倍; 1MB/10MB byte-perfect 均 0 错误 DROP=0"
+    },
+    "agent8_second_step": {
+      "date": "2026-08-15",
+      "result": "PASS",
+      "change": "对称 TDD 双向: arq 删 last_rx_ack + piggyback 统一 expected_rx_seq; MASTER M_DOWN_TX/M_UP_RX(RX_CONT 收上行) + SLAVE S_DOWN_RX/S_GUARD/S_UP_TX(2ms GUARD); radio_test 增 bidir",
+      "bidir_100kb": { "bytes_per_dir": 100000, "errors": 0, "goodput": "100%", "throughput_kbps_per_dir": 37.23 },
+      "bidir_1mb": { "bytes_per_dir": 1000000, "errors": 0, "goodput": "100%", "throughput_kbps_per_dir": 37.23, "duration_s": 214.9 },
+      "master_stats": { "TX_UART": 1100000, "RX_UART": 1100000, "TX_RF": 43211, "RX_RF": 43208, "CRC_ERR": 4, "TIMEOUT": 2, "RETRY": 2, "DUP": 0, "DROP": 0, "TX_FIFO_HW": 87, "RX_FIFO_HW": 48 },
+      "slave_stats": { "TX_UART": 1100000, "RX_UART": 1100000, "TX_RF": 43527, "RX_RF": 43527, "CRC_ERR": 6, "TIMEOUT": 0, "RETRY": 2, "DUP": 2, "DROP": 0, "TX_FIFO_HW": 96, "RX_FIFO_HW": 48 },
+      "conclusion": "双向各 37.23 kbps (合计 ~74 kbps), 1MB byte-perfect 0 错误 DROP=0; RX_CONT 收多帧使 TIMEOUT 从单次RX的~2297 降到 2"
     }
   },
   "known_issues": [
-    { "issue": "MASTER piggyback ack 恒为陈旧值", "severity": "无害", "reason": "MASTER 单向发 DATA, SLAVE 只回 KEEPALIVE" },
+    { "issue": "MASTER piggyback ack 恒为陈旧值", "status": "已解决(对称 TDD 双向 piggyback)" },
     { "issue": "FLRC 63/64 字节 payload 不可用", "status": "已规避(帧长 60)" },
     { "issue": "retry=111 无限重试", "status": "已修复" },
     { "issue": "SX1280 RX 超时(50ms)不触发 DIO1", "severity": "非 bug" },
     { "issue": "SLAVE 近距离 ~1次/帧 CRC 错误(21次/22帧, 0 数据丢失)", "severity": "RF 表征, 待长距离确认", "reason": "强信号 FLRC 同步字虚假触发" },
-    { "issue": "吞吐 ~125 B/s", "severity": "已解决(Agent 8 第一步)", "result": "89.21 kbps (11151 B/s), 达 UART 115200 物理上限", "reason": "改为 Go-Back-N 滑动窗口 + 去固定周期门控" }
+    { "issue": "吞吐 ~125 B/s", "severity": "已解决", "result": "单向 89.21 kbps, 对称 TDD 双向各 37.23 kbps, 均超 2500 B/s 目标" }
   ],
   "next_steps": [
-    "Agent 8 后续: 双向同时传输 + MAVLink/QGC 验证",
+    "MAVLink/QGC 验证: 固件透明, PC 端 mavlink-router/pymavlink 或真 PX4/QGC",
     "实测丢包恢复: 断电 SLAVE 看 MASTER 持续重发且不丢帧(纯 GBN 不放弃)"
   ],
   "constraints": [

@@ -197,6 +197,32 @@ static void test_rx_seq_wrap(void)
     check(arqRxProcess(&rx, &f) == 0, "旧 seq=65534 丢弃");
 }
 
+// 双向 piggyback：A 的 DATA 帧携带对 B 的累积 ACK（ack = A.expected_rx_seq），B 据此确认自己的发送
+static void test_bidirectional_piggyback(void)
+{
+    Arq a, b;
+    arqInit(&a, 3, 8);
+    arqInit(&b, 3, 8);
+
+    Frame f;
+    uint8_t p = 0xAA;
+
+    // B 发 2 帧给 A（seq=0,1），A 按序收到，expected_rx_seq=2
+    arqBuildTxFrame(&b, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(arqRxProcess(&a, &f) == 1, "A 收 b.seq=0");
+    arqBuildTxFrame(&b, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(arqRxProcess(&a, &f) == 1, "A 收 b.seq=1");
+    check(a.expected_rx_seq == 2, "A expected=2");
+
+    // A 发 DATA 帧给 B，piggyback ack = a.expected_rx_seq = 2
+    arqBuildTxFrame(&a, &f, &p, 1, FRAME_TYPE_DATA, 0);
+    check(f.ack == 2, "A DATA 帧 piggyback ack=2");
+
+    // B 收到 A 的 DATA 帧，用 piggyback ack 确认自己的 2 帧
+    check(arqOnAck(&b, f.ack) == 2, "B 确认自己的 2 帧");
+    check(b.send_base == 2, "B send_base=2");
+}
+
 int main(void)
 {
     test_basic_window();
@@ -208,6 +234,7 @@ int main(void)
     test_timeout_retry();
     test_seq_wrap();
     test_rx_seq_wrap();
+    test_bidirectional_piggyback();
 
     printf("\n%s\n", g_fail == 0 ? "ALL TESTS PASSED" : "SOME TESTS FAILED");
     return g_fail == 0 ? 0 : 1;
