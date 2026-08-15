@@ -161,6 +161,15 @@
       "master_stats": { "TX_UART": 1100000, "RX_UART": 1100000, "TX_RF": 43211, "RX_RF": 43208, "CRC_ERR": 4, "TIMEOUT": 2, "RETRY": 2, "DUP": 0, "DROP": 0, "TX_FIFO_HW": 87, "RX_FIFO_HW": 48 },
       "slave_stats": { "TX_UART": 1100000, "RX_UART": 1100000, "TX_RF": 43527, "RX_RF": 43527, "CRC_ERR": 6, "TIMEOUT": 0, "RETRY": 2, "DUP": 2, "DROP": 0, "TX_FIFO_HW": 96, "RX_FIFO_HW": 48 },
       "conclusion": "双向各 37.23 kbps (合计 ~74 kbps), 1MB byte-perfect 0 错误 DROP=0; RX_CONT 收多帧使 TIMEOUT 从单次RX的~2297 降到 2"
+    },
+    "agent8_third_step": {
+      "date": "2026-08-15",
+      "result": "PASS",
+      "change": "MAVLink/QGC 验证: 新增 tools/mavlink_stub/mavlink_stub.py(模拟飞控) + mavlink_send_cmd.py(发命令)",
+      "topology": "A(MASTER)=COM32, B(SLAVE)=COM7, stub 连 B 模拟飞控, QGC/发命令连 A",
+      "verified": ["HEARTBEAT", "PARAM_REQUEST_LIST->PARAM_VALUE", "PARAM_REQUEST_READ", "COMMAND_LONG->COMMAND_ACK", "AUTOPILOT_VERSION", "PING", "遥测 ATTITUDE/GPS/VFR_HUD"],
+      "qgc_result": "QGC 连 COM32 看到 sysid=1 载具, roll/pitch 在动",
+      "note": "端口映射曾误为 A=COM22/B=COM32 导致上行不通; 正确 A=COM32/B=COM7"
     }
   },
   "known_issues": [
@@ -172,8 +181,9 @@
     { "issue": "吞吐 ~125 B/s", "severity": "已解决", "result": "单向 89.21 kbps, 对称 TDD 双向各 37.23 kbps, 均超 2500 B/s 目标" }
   ],
   "next_steps": [
-    "MAVLink/QGC 验证: 固件透明, PC 端 mavlink-router/pymavlink 或真 PX4/QGC",
-    "实测丢包恢复: 断电 SLAVE 看 MASTER 持续重发且不丢帧(纯 GBN 不放弃)"
+    "实测丢包恢复: 断电 SLAVE 看 MASTER 持续重发且不丢帧(纯 GBN 不放弃)",
+    "8h Reliability 长期可靠性验收",
+    "Agent 9 4-link"
   ],
   "constraints": [
     "CPU 保持 80MHz, 勿改 160MHz",
