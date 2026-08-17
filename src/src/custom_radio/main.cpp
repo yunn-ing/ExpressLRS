@@ -1,11 +1,12 @@
 // BAYCKRC-FLRC-DATALINK
 // 角色：TX(单向发) / RX(单向收) / MASTER(Ping-Pong 主) / SLAVE(Ping-Pong 从)
 // MASTER/SLAVE 已集成 Frame 编解码 + Stop-and-Wait ARQ
+// PHY 已解耦：main.cpp 只通过 RadioPhy 接口(gPhy)收发，不直接碰 SX1280 驱动。
 
 #include <Arduino.h>
 #include "board/bayckrc_board.h"
 #include "board/bayckrc_boot_cmd_elrs353.h"
-#include "SX1280Driver.h"
+#include "phy/phy_sx1281_flrc.h"
 #include "link/frame_codec.h"
 #include "link/arq.h"
 #include "buffer/byte_fifo.h"
@@ -13,13 +14,8 @@
 #include "io/command_shell.h"
 #include "diag/radio_stats.h"
 
-SX1280Driver Radio;
-
-// FLRC 配置（保守 profile：650 kbps, CR 1/2, BT 1.0）
-#define RF_FREQ_HZ      2440000000UL
-#define RF_PAYLOAD_LEN  FRAME_TOTAL_LEN  // 60 字节帧（FLRC 上限：4 的倍数且 ≤60）
-#define RF_SYNC_WORD    0x12345678UL
-#define RF_CRC_SEED     0x1234
+// 当前射频后端(2.4G SX1281 FLRC)。换 915M 时只改这一行 + board。
+static const RadioPhy *gPhy = &phySx1281Flrc;
 
 static volatile bool txDone = false;
 static volatile bool rxDone = false;
@@ -30,12 +26,12 @@ static volatile uint32_t gSyncErrors = 0;
 
 static ICACHE_RAM_ATTR bool onRxDone(uint8_t status)
 {
-    if (status & SX12xxDriverCommon::SX12XX_RX_CRC_FAIL)
+    if (status & PHY_RX_CRC_FAIL)
     {
         gCrcErrors++;
         return true;  // 不置 rxDone：丢弃坏帧，靠发送端超时重传
     }
-    if (status & SX12xxDriverCommon::SX12XX_RX_SYNCWORD_ERROR)
+    if (status & PHY_RX_SYNCWORD_ERROR)
     {
         gSyncErrors++;
         return true;
@@ -47,23 +43,6 @@ static ICACHE_RAM_ATTR bool onRxDone(uint8_t status)
 static ICACHE_RAM_ATTR void onTxDone()
 {
     txDone = true;
-}
-
-static void configFlrc()
-{
-    Radio.Config(
-        SX1280_FLRC_BR_0_650_BW_0_6,   // bw = 650 kbps
-        SX1280_FLRC_BT_1,              // sf/BT = Gaussian filter 1.0
-        SX1280_FLRC_CR_1_2,            // cr = 1/2
-        (uint32_t)((double)RF_FREQ_HZ / FREQ_STEP),  // 频率寄存器值
-        32,                            // 前导码
-        false,                         // 不反转 IQ
-        RF_PAYLOAD_LEN,                // payload 长度
-        0xFFFF,                        // RX 超时（0xFFFF = 连续）
-        RF_SYNC_WORD,                  // 同步字
-        RF_CRC_SEED,                   // CRC 种子
-        1                              // FLRC 模式
-    );
 }
 
 // 随机会话 epoch（重启后变化，用于对端检测重启并重新同步）
@@ -80,13 +59,14 @@ static void fillBuf(uint8_t *buf, uint16_t seq)
     buf[1] = 0xBE;
     buf[2] = (uint8_t)(seq >> 8);
     buf[3] = (uint8_t)(seq & 0xFF);
-    for (int i = 4; i < RF_PAYLOAD_LEN; i++)
+    for (int i = 4; i < FRAME_TOTAL_LEN; i++)
         buf[i] = (uint8_t)(i - 4);
 }
 
 static uint16_t readSeq()
 {
-    return ((uint16_t)Radio.RXdataBuffer[2] << 8) | Radio.RXdataBuffer[3];
+    const uint8_t *rx = gPhy->getRxBuffer();
+    return ((uint16_t)rx[2] << 8) | rx[3];
 }
 
 static void waitTxDone()
@@ -154,21 +134,20 @@ void setup()
     Serial.println("BFR BOOT TX");
     pinMode(PIN_LED, OUTPUT);
 
-    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    if (!gPhy->init(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
-    configFlrc();
-    Radio.TXdoneCallback = onTxDone;
+    gPhy->setTxDoneCb(onTxDone);
     Serial.println("TX_READY");
 }
 
 void loop()
 {
     checkBootloaderCommand();
-    uint8_t buf[RF_PAYLOAD_LEN];
+    uint8_t buf[FRAME_TOTAL_LEN];
     fillBuf(buf, txSeq);
 
     txDone = false;
-    Radio.TXnb(buf, RF_PAYLOAD_LEN, SX12XX_Radio_1);
+    gPhy->tx(buf, FRAME_TOTAL_LEN);
     waitTxDone();
 
     Serial.print("TX seq=");
@@ -189,11 +168,10 @@ void setup()
     Serial.println("BFR BOOT RX");
     pinMode(PIN_LED, OUTPUT);
 
-    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    if (!gPhy->init(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
-    configFlrc();
-    Radio.RXdoneCallback = onRxDone;
-    Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+    gPhy->setRxDoneCb(onRxDone);
+    gPhy->startRx();
     Serial.println("RX_READY");
 }
 
@@ -203,11 +181,10 @@ void loop()
     if (rxDone)
     {
         rxDone = false;
-        Radio.GetLastPacketStats();
         Serial.print("RX seq=");
         Serial.print(readSeq());
         Serial.print(" RSSI=");
-        Serial.println(Radio.LastPacketRSSI);
+        Serial.println(gPhy->getLastRssi());
         digitalWrite(PIN_LED, !digitalRead(PIN_LED));
     }
     delay(1);
@@ -250,9 +227,8 @@ void setup()
     Serial.println("BFR BOOT MASTER");
     pinMode(PIN_LED, OUTPUT);
 
-    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    if (!gPhy->init(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
-    configFlrc();
     arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
     arq.epoch = randomEpoch();  // 随机会话 ID，重启后变化
     bfifoInit(&txFifo);
@@ -260,8 +236,8 @@ void setup()
     cfgInit(&cfg);
     statsInit(&stats);
     cmdInit(&cmd, &cfg, &stats);
-    Radio.TXdoneCallback = onTxDone;
-    Radio.RXdoneCallback = onRxDone;
+    gPhy->setTxDoneCb(onTxDone);
+    gPhy->setRxDoneCb(onRxDone);
     Serial.println("MASTER_READY");
 
     mState = M_DOWN_TX;
@@ -291,7 +267,7 @@ static int masterSendCurrent(void)
         uint16_t seq = arq.send_base + (uint16_t)mTxIdx;
         is_last = (mTxIdx == arqOutstanding(&arq) - 1);
         txDone = false;
-        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         stats.retries++;
     }
@@ -309,7 +285,7 @@ static int masterSendCurrent(void)
         frameEncode(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], &frame);
 
         txDone = false;
-        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         is_last = (flags & FRAME_FLAG_END_BURST) ? 1 : 0;
     }
@@ -321,7 +297,7 @@ static int masterSendCurrent(void)
         frameEncode(txWindow[0], &frame);
 
         txDone = false;
-        Radio.TXnb(txWindow[0], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[0], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         is_last = 1;
     }
@@ -351,7 +327,7 @@ void loop()
             {
                 // 下行 burst 发完，切 RX_CONT 收 SLAVE 上行 burst（连续收多帧）
                 rxDone = false;
-                Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+                gPhy->startRx();
                 mEnterTime = micros();
                 mState = M_UP_RX;
             }
@@ -367,10 +343,9 @@ void loop()
         if (rxDone)
         {
             rxDone = false;
-            Radio.GetLastPacketStats();
-            statsNoteRssi(&stats, Radio.LastPacketRSSI);
+            statsNoteRssi(&stats, gPhy->getLastRssi());
             stats.rx_rf_frames++;
-            frameDecode(Radio.RXdataBuffer, &frame);
+            frameDecode(gPhy->getRxBuffer(), &frame);
 
             // 上行 DATA 帧：交付 rxFifo
             if (frame.type == FRAME_TYPE_DATA)
@@ -457,9 +432,8 @@ void setup()
     Serial.println("BFR BOOT SLAVE");
     pinMode(PIN_LED, OUTPUT);
 
-    if (!Radio.Begin(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
+    if (!gPhy->init(2400000000UL, 2500000000UL)) { Serial.println("RADIO=FAIL"); return; }
     Serial.println("RADIO=OK");
-    configFlrc();
     arqInit(&arq, 3, ARQ_WINDOW_DEFAULT);
     arq.epoch = randomEpoch();  // 随机会话 ID，重启后变化
     bfifoInit(&txFifo);
@@ -467,9 +441,9 @@ void setup()
     cfgInit(&cfg);
     statsInit(&stats);
     cmdInit(&cmd, &cfg, &stats);
-    Radio.TXdoneCallback = onTxDone;
-    Radio.RXdoneCallback = onRxDone;
-    Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+    gPhy->setTxDoneCb(onTxDone);
+    gPhy->setRxDoneCb(onRxDone);
+    gPhy->startRx();
     Serial.println("SLAVE_READY");
 }
 
@@ -496,7 +470,7 @@ static int slaveSendCurrent(void)
         uint16_t seq = arq.send_base + (uint16_t)sTxIdx;
         is_last = (sTxIdx == arqOutstanding(&arq) - 1);
         txDone = false;
-        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         stats.retries++;
     }
@@ -514,7 +488,7 @@ static int slaveSendCurrent(void)
         frameEncode(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], &frame);
 
         txDone = false;
-        Radio.TXnb(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[seq & (ARQ_WINDOW_DEFAULT - 1)], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         is_last = (flags & FRAME_FLAG_END_BURST) ? 1 : 0;
     }
@@ -526,7 +500,7 @@ static int slaveSendCurrent(void)
         frameEncode(txWindow[0], &frame);
 
         txDone = false;
-        Radio.TXnb(txWindow[0], FRAME_TOTAL_LEN, SX12XX_Radio_1);
+        gPhy->tx(txWindow[0], FRAME_TOTAL_LEN);
         stats.tx_rf_frames++;
         is_last = 1;
     }
@@ -553,10 +527,9 @@ void loop()
         if (rxDone)
         {
             rxDone = false;
-            Radio.GetLastPacketStats();
-            statsNoteRssi(&stats, Radio.LastPacketRSSI);
+            statsNoteRssi(&stats, gPhy->getLastRssi());
             stats.rx_rf_frames++;
-            frameDecode(Radio.RXdataBuffer, &frame);
+            frameDecode(gPhy->getRxBuffer(), &frame);
 
             // 下行 DATA 帧：交付 rxFifo
             if (frame.type == FRAME_TYPE_DATA)
@@ -599,7 +572,7 @@ void loop()
             if (sTxLast)
             {
                 // 上行 burst 发完，切回 RX_CONT
-                Radio.RXnb(SX1280_MODE_RX_CONT, 0xFFFF);
+                gPhy->startRx();
                 sState = S_DOWN_RX;
             }
             else

@@ -221,9 +221,9 @@ class MavlinkStub:
 
     def send_attitude(self):
         t_ms = monotonic_ms(self.start_monotonic)
-        phase = (time.monotonic() - self.start_monotonic) * 0.25
-        roll = math.radians(2.0) * math.sin(phase)
-        pitch = math.radians(1.0) * math.cos(phase)
+        # 姿态保持水平（roll/pitch=0），yaw 固定，避免 QGC 地平仪因摆动而跳动
+        roll = 0.0
+        pitch = 0.0
         yaw = math.radians(self.heading_deg)
         self.master.mav.attitude_send(
             t_ms,
@@ -692,7 +692,7 @@ class MavlinkStub:
 
             if now >= next_att:
                 self.send_attitude()
-                next_att = now + 0.2      # 5 Hz
+                next_att = now + 1.0      # 1 Hz（原 5Hz，降低避免 QGC 刷新跳动）
 
             if now >= next_gps:
                 self.send_gps()

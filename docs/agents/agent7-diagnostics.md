@@ -43,3 +43,4 @@ DURATION
 ```
 
 同时固件支持 `AT+STAT?`。
+验
